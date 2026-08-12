@@ -50,6 +50,8 @@ def test_public_package_exports_only_supported_grid_api():
         "ChannelGridSpec",
         "ParallelogramGridSpec",
         "LimitedAreaGridSpec",
+        "RegionSelectionOptions",
+        "OpenBoundaryOptions",
         "Region",
     ]
     assert "write_icon_grid" not in grid_generator_package.__all__
@@ -146,8 +148,8 @@ def test_parse_grid_spec_negative_bisection_defensive_guard(monkeypatch):
 
 def test_generate_grid_accepts_all_public_grid_specs():
     global_grid = generate_grid(parse_grid_spec("R01B00"))
-    torus_grid = generate_grid(TorusGridSpec(nx=4, ny=3, edge_length=1.0))
-    stretched_grid = generate_grid(StretchedTorusGridSpec(nx=4, ny=3, edge_length=1.0))
+    torus_grid = generate_grid(TorusGridSpec(nx=4, ny=4, edge_length=1.0))
+    stretched_grid = generate_grid(StretchedTorusGridSpec(nx=4, ny=4, edge_length=1.0))
     channel_grid = generate_grid(ChannelGridSpec(nx=3, ny=2, edge_length=1.0))
     parallelogram_grid = generate_grid(ParallelogramGridSpec(nx=3, ny=2, edge_length=1.0))
     ragged_grid = generate_grid(RaggedOrthogonalGridSpec(nx=3, ny=2, dx=1.0, dy=1.0))
@@ -168,10 +170,11 @@ def test_generate_grid_accepts_all_public_grid_specs():
     assert global_grid.metadata["grid_geometry"] == 1
     assert torus_grid.metadata["grid_geometry"] == 2
     assert stretched_grid.metadata["grid_geometry"] == 2
-    assert channel_grid.metadata["grid_geometry"] == 2
-    assert parallelogram_grid.metadata["grid_geometry"] == 2
-    assert ragged_grid.metadata["grid_geometry"] == 2
-    assert limited_area_grid.metadata["grid_geometry"] == 3
+    assert channel_grid.metadata["grid_geometry"] == 3
+    assert parallelogram_grid.metadata["grid_geometry"] == 4
+    assert ragged_grid.metadata["grid_geometry"] == 4
+    assert limited_area_grid.metadata["grid_geometry"] == 1
+    assert limited_area_grid.metadata["open_boundary"] == 1
 
 
 @pytest.mark.parametrize(
@@ -231,6 +234,25 @@ def test_generate_grid_rejects_invalid_options(options, error, message):
 def test_grid_uuid_rejects_invalid_numeric_inputs(kwargs, error, message):
     with pytest.raises(error, match=message):
         gg.grid_uuid("R01B00", **kwargs)
+
+
+@pytest.mark.parametrize("grid_name", ["R01B00", "R02B00", "R03B00", "R04B00"])
+def test_grid_uuid_matches_generated_grid_for_all_root_subdivisions(grid_name):
+    options = {"sphere_radius": 9.0, "optimize_global": False}
+    grid = generate_grid(grid_name, options=options)
+
+    assert gg.grid_uuid(grid_name, options=options) == grid.metadata["uuidOfHGrid"]
+
+
+def test_grid_uuid_explicit_sphere_radius_overrides_options():
+    options = {"sphere_radius": 8.0, "optimize_global": False}
+    expected = generate_grid(
+        "R03B00",
+        options=options,
+        sphere_radius=9.0,
+    ).metadata["uuidOfHGrid"]
+
+    assert gg.grid_uuid("R03B00", options=options, sphere_radius=9.0) == expected
 
 
 @pytest.mark.parametrize(
@@ -310,7 +332,7 @@ def test_generate_grid_accepts_keyword_option_overrides():
 )
 def test_planar_specs_reject_explicit_global_optimization(call_kwargs):
     with pytest.raises(ValueError, match="only supported for global grids"):
-        generate_grid(TorusGridSpec(nx=4, ny=3, edge_length=1.0), **call_kwargs)
+        generate_grid(TorusGridSpec(nx=4, ny=4, edge_length=1.0), **call_kwargs)
 
 
 @pytest.mark.parametrize(
@@ -323,7 +345,7 @@ def test_planar_specs_reject_explicit_global_optimization(call_kwargs):
     ],
 )
 def test_planar_specs_accept_absent_or_disabled_global_optimization(call_kwargs):
-    grid = generate_grid(TorusGridSpec(nx=4, ny=3, edge_length=1.0), **call_kwargs)
+    grid = generate_grid(TorusGridSpec(nx=4, ny=4, edge_length=1.0), **call_kwargs)
 
     assert grid.metadata["grid_geometry"] == 2
     assert grid.options.optimize_global is False

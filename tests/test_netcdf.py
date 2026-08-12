@@ -9,31 +9,80 @@ import numpy as np
 import pytest
 
 from grid_generator import (
+    ChannelGridSpec,
     GlobalGridSpec,
+    LimitedAreaGridSpec,
+    ParallelogramGridSpec,
     Region,
+    RegionSelectionOptions,
     TorusGridSpec,
     generate_grid,
     generate_grid_to_netcdf,
 )
 from grid_generator import _netcdf
+from grid_generator import _limited_area
 from grid_generator import _streaming
 from grid_generator.cutting import cut_grid
+from grid_generator.planar import RaggedOrthogonalGridSpec, StretchedTorusGridSpec
 
 
 def unit_rows(points):
     return points / np.linalg.norm(points, axis=1)[:, np.newaxis]
 
 
+def assert_netcdf_variables_equal(reference_path, actual_path):
+    netcdf4 = pytest.importorskip("netCDF4")
+    with (
+        netcdf4.Dataset(reference_path) as reference,
+        netcdf4.Dataset(actual_path) as actual,
+    ):
+        assert list(actual.dimensions) == list(reference.dimensions)
+        assert list(actual.variables) == list(reference.variables)
+        for name, expected_variable in reference.variables.items():
+            actual_variable = actual.variables[name]
+            assert actual_variable.dtype == expected_variable.dtype
+            assert actual_variable.dimensions == expected_variable.dimensions
+            assert set(actual_variable.ncattrs()) == set(expected_variable.ncattrs())
+            expected = expected_variable[:]
+            values = actual_variable[:]
+            if np.issubdtype(expected.dtype, np.floating):
+                assert np.allclose(
+                    values,
+                    expected,
+                    rtol=1.0e-13,
+                    atol=1.0e-12,
+                ), name
+            else:
+                assert np.array_equal(values, expected), name
+
+
 def test_netcdf_field_profiles_have_audited_contract_sizes():
     profiles = _netcdf.ICON_NETCDF_FIELD_PROFILES
 
     assert set(profiles) == {"full", "reduced", "icon", "icon4py"}
-    assert len(_netcdf.ICON_NETCDF_FIELD_NAMES) == 85
-    assert len(profiles["full"]) == 85
+    assert len(_netcdf.ICON_NETCDF_FIELD_NAMES) == 88
+    assert len(profiles["full"]) == 88
     assert len(profiles["reduced"]) == 46
     assert len(profiles["icon"]) == 38
     assert len(profiles["icon4py"]) == 26
     assert profiles["reduced"] == profiles["icon"] | profiles["icon4py"]
+
+
+def test_netcdf_schema_definition_matches_chunked_field_assembly(tmp_path):
+    netcdf4 = pytest.importorskip("netCDF4")
+    definitions = _netcdf._icon_variable_definitions()
+    assert tuple(name for name, *_ in definitions) == _netcdf.ICON_NETCDF_FIELD_NAMES
+
+    schema = {name: (dims, dtype, attrs) for name, dims, dtype, attrs in definitions}
+    output = generate_grid("R01B01").to_netcdf(tmp_path / "schema.nc")
+    with netcdf4.Dataset(output) as dataset:
+        assert tuple(dataset.variables) == _netcdf.ICON_NETCDF_FIELD_NAMES
+        for name, variable in dataset.variables.items():
+            expected_dims, expected_dtype, expected_attrs = schema[name]
+            assert variable.dimensions == expected_dims
+            assert variable.dtype == expected_dtype
+            actual_attrs = {attr: variable.getncattr(attr) for attr in variable.ncattrs()}
+            assert expected_attrs.items() <= actual_attrs.items()
 
 
 @pytest.mark.parametrize("profile", ["full", "reduced", "icon", "icon4py"])
@@ -96,6 +145,19 @@ def test_netcdf_explicit_field_collection_is_validated_and_schema_ordered(tmp_pa
     assert not (tmp_path / ".never-generated.nc.work").exists()
 
 
+def test_default_netcdf_includes_established_compatibility_fields(tmp_path):
+    netcdf4 = pytest.importorskip("netCDF4")
+    output = generate_grid("R02B01").to_netcdf(tmp_path / "grid.nc")
+
+    with netcdf4.Dataset(output) as dataset:
+        assert dataset.variables["quadrilateral_area"].dimensions == ("edge",)
+        assert np.all(dataset.variables["quadrilateral_area"][:] == 0.0)
+        assert dataset.variables["vlon_vertices"].dimensions == ("vertex", "ne")
+        assert dataset.variables["vlat_vertices"].dimensions == ("vertex", "ne")
+        assert dataset.variables["vlon"].getncattr("bounds") == "vlon_vertices"
+        assert dataset.variables["vlat"].getncattr("bounds") == "vlat_vertices"
+
+
 def test_streamed_global_netcdf_matches_in_memory_export(monkeypatch, tmp_path):
     netcdf4 = pytest.importorskip("netCDF4")
     pytest.importorskip("numba")
@@ -140,6 +202,315 @@ def test_streamed_global_netcdf_matches_in_memory_export(monkeypatch, tmp_path):
     checkpoint = tmp_path / ".streamed.nc.work" / "R01B02"
     assert (checkpoint / "manifest.json").is_file()
     assert not (tmp_path / "streamed.nc.partial").exists()
+
+
+def test_small_global_file_export_keeps_numpy_only_contract(
+    monkeypatch,
+    tmp_path,
+):
+    pytest.importorskip("netCDF4")
+
+    def fail_numba(*_args, **_kwargs):
+        raise AssertionError("small auto-accelerator export attempted a Numba kernel")
+
+    monkeypatch.setattr(_streaming._accelerated, "cell_areas_numba", fail_numba)
+    monkeypatch.setattr(
+        _streaming._accelerated,
+        "spherical_edge_metrics_numba",
+        fail_numba,
+    )
+    monkeypatch.setattr(
+        _streaming._accelerated,
+        "dual_areas_from_edges_numba",
+        fail_numba,
+    )
+    reference = generate_grid("R01B00", accelerator="auto").to_netcdf(
+        tmp_path / "reference.nc"
+    )
+    actual = generate_grid_to_netcdf(
+        "R01B00",
+        tmp_path / "actual.nc",
+        accelerator="auto",
+        chunk_size=7,
+    )
+
+    assert_netcdf_variables_equal(reference, actual)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "R01B00",
+        TorusGridSpec(nx=4, ny=4, edge_length=1.0),
+        StretchedTorusGridSpec(nx=4, ny=4, edge_length=1.0),
+        ChannelGridSpec(nx=4, ny=3, edge_length=1.0),
+        ParallelogramGridSpec(nx=4, ny=3, edge_length=1.0, shear=0.2),
+        RaggedOrthogonalGridSpec(nx=4, ny=3, dx=1.0, dy=0.8),
+        LimitedAreaGridSpec(
+            parent="R01B02",
+            region=Region.circle(lon=0.0, lat=0.0, radius_degrees=55.0),
+            local_optimization_iterations=5,
+        ),
+        LimitedAreaGridSpec(
+            parent="R01B02",
+            region=Region.rotated_lonlat_box(
+                pole_lon=-170.0,
+                pole_lat=43.0,
+                center_lon=-1.0,
+                center_lat=-0.5,
+                half_width_lon=30.0,
+                half_width_lat=20.0,
+            ),
+            construction="cut_final",
+            selection=RegionSelectionOptions(
+                inclusion="overlap",
+                cleanup="none",
+            ),
+            local_optimization_iterations=0,
+        ),
+    ],
+    ids=[
+        "global",
+        "torus",
+        "stretched-torus",
+        "channel",
+        "parallelogram",
+        "ragged",
+        "limited-refine-last",
+        "limited-cut-final",
+    ],
+)
+def test_common_file_pipeline_matches_in_memory_export(spec, tmp_path):
+    options = {
+        "max_cells": None,
+        "optimize_global": False,
+    }
+    reference = generate_grid(spec, options).to_netcdf(
+        tmp_path / "reference.nc",
+        fields="full",
+    )
+    actual = generate_grid_to_netcdf(
+        spec,
+        tmp_path / "actual.nc",
+        options,
+        fields="full",
+        chunk_size=7,
+    )
+
+    assert_netcdf_variables_equal(reference, actual)
+
+
+def test_limited_area_parent_uses_and_resumes_global_checkpoints(
+    monkeypatch,
+    tmp_path,
+):
+    pytest.importorskip("netCDF4")
+    pytest.importorskip("numba")
+    monkeypatch.setattr(_streaming, "DEFAULT_IN_MEMORY_BASE_CELLS", 20)
+    spec = LimitedAreaGridSpec(
+        parent="R01B03",
+        region=Region.circle(lon=0.0, lat=0.0, radius_degrees=35.0),
+        local_optimization_iterations=0,
+    )
+    options = {
+        "max_cells": None,
+        "accelerator": "numba",
+        "optimize_global": False,
+    }
+    work_dir = tmp_path / "checkpoints"
+    first = generate_grid_to_netcdf(
+        spec,
+        tmp_path / "first.nc",
+        options,
+        work_dir=work_dir,
+        chunk_size=11,
+    )
+    parent_manifest = work_dir / "R01B02" / "manifest.json"
+    assert parent_manifest.is_file()
+    assert '"has_provenance": false' in parent_manifest.read_text()
+
+    def fail_refinement(*_args, **_kwargs):
+        raise AssertionError("completed parent checkpoint was not resumed")
+
+    monkeypatch.setattr(
+        _streaming,
+        "_refine_compact_global_grid",
+        fail_refinement,
+    )
+    second = generate_grid_to_netcdf(
+        spec,
+        tmp_path / "second.nc",
+        options,
+        work_dir=work_dir,
+        chunk_size=11,
+    )
+    assert_netcdf_variables_equal(first, second)
+
+
+def test_compact_limited_area_selection_respects_chunk_size(monkeypatch):
+    parent = _streaming._compact_from_icon_grid(
+        generate_grid("R01B02", optimize_global=False)
+    )
+    spec = LimitedAreaGridSpec(
+        parent="R01B02",
+        region=Region.circle(lon=0.0, lat=0.0, radius_degrees=40.0),
+        selection=RegionSelectionOptions(cleanup="none"),
+    )
+    from grid_generator import grid_generator as gg
+
+    cell_centers = gg._cell_centers
+    observed = []
+
+    def tracked_cell_centers(vertices, cells, *args, **kwargs):
+        observed.append(cells.shape[0])
+        return cell_centers(vertices, cells, *args, **kwargs)
+
+    monkeypatch.setattr(gg, "_cell_centers", tracked_cell_centers)
+    selected = _limited_area._selected_compact_cells(parent, spec, chunk_size=7)
+
+    assert selected.size > 0
+    assert max(observed) <= 7
+
+
+@pytest.mark.parametrize(
+    ("region", "inclusion"),
+    [
+        (Region.circle(lon=10.0, lat=5.0, radius_degrees=35.0), "circumradius"),
+        (
+            Region.lonlat_box(
+                lon_min=-35.0,
+                lon_max=25.0,
+                lat_min=-20.0,
+                lat_max=30.0,
+            ),
+            "circumradius",
+        ),
+        (
+            Region.rectangle(
+                center_lon=5.0,
+                center_lat=-10.0,
+                width_degrees=50.0,
+                height_degrees=30.0,
+                angle_degrees=20.0,
+            ),
+            "circumradius",
+        ),
+        (
+            Region.rotated_lonlat_box(
+                pole_lon=-170.0,
+                pole_lat=43.0,
+                center_lon=-1.0,
+                center_lat=-0.5,
+                half_width_lon=25.0,
+                half_width_lat=15.0,
+            ),
+            "circumradius",
+        ),
+        (
+            Region.polygon(
+                points=((-35.0, -5.0), (0.0, 30.0), (35.0, -5.0)),
+            ),
+            "circumradius",
+        ),
+        (Region.circle(lon=10.0, lat=5.0, radius_degrees=35.0), "center"),
+        (
+            Region.polygon(
+                points=((-35.0, -5.0), (0.0, 30.0), (35.0, -5.0)),
+            ),
+            "overlap",
+        ),
+    ],
+    ids=[
+        "circle",
+        "lonlat-box",
+        "rectangle",
+        "rotated-box",
+        "polygon",
+        "center",
+        "overlap",
+    ],
+)
+def test_compact_limited_area_selection_matches_in_memory_policy(
+    region,
+    inclusion,
+):
+    parent = generate_grid("R02B02", optimize_global=False)
+    compact = _streaming._compact_from_icon_grid(parent)
+    spec = LimitedAreaGridSpec(
+        parent="R02B02",
+        region=region,
+        selection=RegionSelectionOptions(
+            inclusion=inclusion,
+            cleanup="none",
+        ),
+    )
+
+    expected = _limited_area._selected_cells(parent, spec)
+    actual = _limited_area._selected_compact_cells(compact, spec, chunk_size=17)
+
+    assert np.array_equal(actual, expected)
+
+
+def test_file_pipeline_validates_chunk_size_for_planar_grid(tmp_path):
+    output = tmp_path / "invalid.nc"
+    with pytest.raises(ValueError, match="positive integer"):
+        generate_grid_to_netcdf(
+            ChannelGridSpec(nx=4, ny=3, edge_length=1.0),
+            output,
+            chunk_size=0,
+        )
+    assert not output.exists()
+
+
+def test_planar_file_pipeline_builds_export_only_fields_in_chunks(
+    monkeypatch,
+    tmp_path,
+):
+    pytest.importorskip("netCDF4")
+    observed = []
+    edge_bounds = _netcdf._edge_coordinate_bounds
+
+    def tracked_edge_bounds(grid, coordinate, *, section=slice(None)):
+        observed.append(section.stop - (section.start or 0))
+        return edge_bounds(grid, coordinate, section=section)
+
+    monkeypatch.setattr(_netcdf, "_edge_coordinate_bounds", tracked_edge_bounds)
+    output = generate_grid_to_netcdf(
+        ParallelogramGridSpec(nx=9, ny=7, edge_length=1.0, shear=0.2),
+        tmp_path / "chunked-planar.nc",
+        chunk_size=5,
+    )
+
+    assert output.is_file()
+    assert observed
+    assert max(observed) <= 5
+
+
+def test_non_global_chunked_writer_does_not_publish_incomplete_output(
+    monkeypatch,
+    tmp_path,
+):
+    pytest.importorskip("netCDF4")
+    field_chunk = _netcdf._icon_field_chunk
+
+    def fail_during_metrics(grid, name, section):
+        if name == "edge_length":
+            raise RuntimeError("injected planar metric failure")
+        return field_chunk(grid, name, section)
+
+    monkeypatch.setattr(_netcdf, "_icon_field_chunk", fail_during_metrics)
+    output = tmp_path / "planar.nc"
+    output.write_bytes(b"previous completed output")
+
+    with pytest.raises(RuntimeError, match="injected planar metric failure"):
+        generate_grid_to_netcdf(
+            ChannelGridSpec(nx=5, ny=4, edge_length=1.0),
+            output,
+            chunk_size=5,
+        )
+
+    assert output.read_bytes() == b"previous completed output"
+    assert (tmp_path / "planar.nc.partial").is_file()
 
 
 @pytest.mark.parametrize(
@@ -226,11 +597,26 @@ def test_custom_streamed_mesh_fields_skip_cell_and_edge_center_construction(
         }.isdisjoint(dataset.ncattrs())
 
 
-def test_streamed_generation_rejects_non_global_grid(tmp_path):
-    with pytest.raises(TypeError, match="global grids only"):
+def test_file_oriented_generation_accepts_direct_grid_option_overrides(tmp_path):
+    netcdf4 = pytest.importorskip("netCDF4")
+    output = generate_grid_to_netcdf(
+        TorusGridSpec(nx=3, ny=4, edge_length=1.0),
+        tmp_path / "torus.nc",
+        options={"sphere_radius": 2.0},
+        sphere_radius=3.0,
+        fields=["clon", "vertex_of_cell"],
+    )
+
+    with netcdf4.Dataset(output) as dataset:
+        assert dataset.getncattr("grid_geometry") == 2
+        assert dataset.getncattr("sphere_radius") == 3.0
+        assert list(dataset.variables) == ["clon", "vertex_of_cell"]
+
+    with pytest.raises(TypeError, match="unknown grid option"):
         generate_grid_to_netcdf(
-            TorusGridSpec(nx=3, ny=3, edge_length=1.0),
-            tmp_path / "torus.nc",
+            TorusGridSpec(nx=3, ny=4, edge_length=1.0),
+            tmp_path / "invalid.nc",
+            not_an_option=True,
         )
 
 
@@ -246,9 +632,7 @@ def test_streamed_base_stage_is_selected_by_cell_count(
     spec,
     expected_base_bisection,
 ):
-    assert (
-        _streaming._in_memory_base_bisection(spec) == expected_base_bisection
-    )
+    assert _streaming._in_memory_base_bisection(spec) == expected_base_bisection
 
 
 def test_streamed_generation_rejects_unbounded_root_stage(tmp_path):
@@ -405,16 +789,17 @@ def test_high_resolution_streaming_fails_early_without_accelerator(
 
 def test_torus_netcdf_export_contains_complete_periodic_grid(tmp_path):
     netcdf4 = pytest.importorskip("netCDF4")
-    grid = generate_grid(TorusGridSpec(nx=4, ny=3, edge_length=2.0))
+    grid = generate_grid(TorusGridSpec(nx=4, ny=4, edge_length=2.0))
     path = grid.to_netcdf(tmp_path / "torus.nc")
 
     with netcdf4.Dataset(path) as dataset:
-        assert dataset.dimensions["cell"].size == 24
-        assert dataset.dimensions["vertex"].size == 12
-        assert dataset.dimensions["edge"].size == 36
+        assert dataset.dimensions["cell"].size == 32
+        assert dataset.dimensions["vertex"].size == 16
+        assert dataset.dimensions["edge"].size == 48
         assert dataset.getncattr("grid_geometry") == 2
+        assert dataset.getncattr("periodic_layout") == "rectangular"
         assert dataset.getncattr("torus_nx") == 4
-        assert dataset.getncattr("torus_ny") == 3
+        assert dataset.getncattr("torus_ny") == 4
         assert np.array_equal(
             dataset.variables["adjacent_cell_of_edge"][:], grid.edge_cells.T + 1
         )
@@ -426,10 +811,26 @@ def test_torus_netcdf_export_contains_complete_periodic_grid(tmp_path):
         )
         assert dataset.variables["edgequad_area"].getncattr("units") == "m2"
 
+        vertices = np.column_stack(
+            (
+                dataset.variables["cartesian_x_vertices"][:],
+                dataset.variables["cartesian_y_vertices"][:],
+            )
+        )
+        edges = dataset.variables["edge_vertices"][:].T - 1
+        vectors = vertices[edges[:, 1]] - vertices[edges[:, 0]]
+        vectors[:, 0] -= dataset.getncattr("domain_length") * np.rint(
+            vectors[:, 0] / dataset.getncattr("domain_length")
+        )
+        vectors[:, 1] -= dataset.getncattr("domain_height") * np.rint(
+            vectors[:, 1] / dataset.getncattr("domain_height")
+        )
+        assert np.allclose(np.linalg.norm(vectors, axis=1), 2.0)
+
 
 def test_planar_cut_netcdf_retains_physical_edgequad_area(tmp_path):
     netcdf4 = pytest.importorskip("netCDF4")
-    parent = generate_grid(TorusGridSpec(nx=6, ny=5, edge_length=2.0))
+    parent = generate_grid(TorusGridSpec(nx=6, ny=6, edge_length=2.0))
     grid = cut_grid(
         parent,
         Region.lonlat_box(
@@ -440,14 +841,109 @@ def test_planar_cut_netcdf_retains_physical_edgequad_area(tmp_path):
         ),
     )
 
+    assert grid.metadata["domain_length"] == pytest.approx(parent.spec.domain_length)
+    assert grid.metadata["domain_height"] == pytest.approx(parent.spec.domain_height)
+    assert grid.metadata["periodic_layout"] == parent.spec.periodic_layout
+
     path = grid.to_netcdf(tmp_path / "planar-cut.nc")
 
     with netcdf4.Dataset(path) as dataset:
+        assert dataset.getncattr("domain_length") == pytest.approx(
+            parent.spec.domain_length
+        )
+        assert dataset.getncattr("domain_height") == pytest.approx(
+            parent.spec.domain_height
+        )
+        assert dataset.getncattr("periodic_layout") == parent.spec.periodic_layout
         assert np.allclose(
             dataset.variables["edgequad_area"][:],
             grid.geometry["edgequad_area"],
         )
         assert dataset.variables["edgequad_area"].getncattr("units") == "m2"
+        assert np.any(dataset.variables["neighbor_cell_index"][:] == -1)
+        assert np.any(dataset.variables["adjacent_cell_of_edge"][:] == -1)
+        assert np.any(dataset.variables["cells_of_vertex"][:] == -1)
+        assert not np.any(dataset.variables["neighbor_cell_index"][:] == 0)
+
+
+def test_refine_last_limited_area_netcdf_has_icon_boundary_contract(tmp_path):
+    netcdf4 = pytest.importorskip("netCDF4")
+    grid = generate_grid(
+        LimitedAreaGridSpec(
+            parent="R02B02",
+            region=Region.circle(lon=0.0, lat=0.0, radius_degrees=45.0),
+            local_optimization_iterations=0,
+        ),
+        optimize_global=False,
+    )
+    path = grid.to_netcdf(tmp_path / "limited.nc", fields="full")
+
+    with netcdf4.Dataset(path) as dataset:
+        assert dataset.getncattr("grid_geometry") == 1
+        assert dataset.getncattr("open_boundary") == 1
+        assert dataset.getncattr("grid_root") == 2
+        assert dataset.getncattr("grid_level") == 2
+        assert dataset.getncattr("boundary_depth_index") == 14
+        assert dataset.getncattr("construction_parent_grid_name") == "R02B01"
+        assert dataset.getncattr("uuidOfParHGrid") == grid.metadata["uuidOfParHGrid"]
+        assert np.any(dataset.variables["neighbor_cell_index"][:] == -1)
+        assert np.any(dataset.variables["adjacent_cell_of_edge"][:] == -1)
+        assert np.array_equal(
+            dataset.variables["refin_c_ctrl"][:],
+            grid.refinement["refin_c_ctrl"],
+        )
+        assert set(np.unique(dataset.variables["parent_cell_type"][:])) == {
+            200,
+            201,
+            202,
+            203,
+        }
+        assert np.any(dataset.variables["parent_vertex_index"][:] < 0)
+
+
+def test_limited_area_icon_profile_selects_spherical_reconstruction(tmp_path):
+    netcdf4 = pytest.importorskip("netCDF4")
+    grid = generate_grid(
+        LimitedAreaGridSpec(
+            parent="R02B01",
+            region=Region.circle(lon=0.0, lat=0.0, radius_degrees=60.0),
+            local_optimization_iterations=0,
+        ),
+        optimize_global=False,
+    )
+    path = grid.to_netcdf(tmp_path / "limited-icon.nc", fields="icon")
+
+    with netcdf4.Dataset(path) as dataset:
+        assert dataset.getncattr("grid_geometry") == 1
+        assert dataset.getncattr("open_boundary") == 1
+        assert "cartesian_x_vertices" not in dataset.variables
+        assert np.any(dataset.variables["neighbor_cell_index"][:] == -1)
+        assert np.any(dataset.variables["adjacent_cell_of_edge"][:] == -1)
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected_geometry"),
+    [
+        (StretchedTorusGridSpec(nx=4, ny=4, edge_length=2.0), 2),
+        (ChannelGridSpec(nx=3, ny=2, edge_length=2.0), 3),
+        (ParallelogramGridSpec(nx=3, ny=2, edge_length=2.0), 4),
+        (RaggedOrthogonalGridSpec(nx=3, ny=2, dx=2.0, dy=1.5), 4),
+    ],
+)
+def test_planar_netcdf_uses_icon_geometry_enum(spec, expected_geometry, tmp_path):
+    netcdf4 = pytest.importorskip("netCDF4")
+    grid = generate_grid(spec)
+    path = grid.to_netcdf(tmp_path / f"planar-{expected_geometry}.nc")
+
+    with netcdf4.Dataset(path) as dataset:
+        assert dataset.getncattr("grid_geometry") == expected_geometry
+        assert dataset.getncattr("domain_length") == pytest.approx(spec.domain_length)
+        assert dataset.getncattr("domain_height") == pytest.approx(spec.domain_height)
+        assert "open_boundary" not in dataset.ncattrs()
+        assert np.allclose(
+            dataset.variables["cartesian_x_vertices"][:],
+            grid.vertices[:, 0],
+        )
 
 
 def test_to_netcdf_writes_expected_icon_grid_content(tmp_path):
@@ -724,28 +1220,19 @@ def test_to_netcdf_reports_missing_netcdf4(monkeypatch, tmp_path):
 
 def test_netcdf_writer_releases_field_before_requesting_next(monkeypatch, tmp_path):
     grid = generate_grid("R01B00")
+    previous = None
 
-    class TrackingFields:
-        def __init__(self):
-            self.index = 0
-            self.previous = None
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            if self.previous is not None:
-                assert self.previous() is None
-            if self.index == 2:
-                raise StopIteration
-            data = np.full(grid.dims["cell"], self.index, dtype=np.float64)
-            self.previous = weakref.ref(data)
-            self.index += 1
-            return f"field_{self.index}", ("cell",), data, {}
+    def tracking_chunk(unused_grid, name, section):
+        nonlocal previous
+        if previous is not None:
+            assert previous() is None
+        data = np.full(section.stop - (section.start or 0), len(name), dtype=np.float64)
+        previous = weakref.ref(data)
+        return data
 
     class Variable:
         def __setitem__(self, key, value):
-            assert key == slice(None)
+            assert key == (slice(0, grid.dims["cell"]),)
             assert value.shape == (grid.dims["cell"],)
 
         def setncattr(self, name, value):
@@ -773,8 +1260,12 @@ def test_netcdf_writer_releases_field_before_requesting_next(monkeypatch, tmp_pa
     monkeypatch.setitem(sys.modules, "netCDF4", types.SimpleNamespace(Dataset=Dataset))
     monkeypatch.setattr(
         _netcdf,
-        "_icon_fields",
-        lambda unused_grid, unused_fields: TrackingFields(),
+        "_icon_variable_definitions",
+        lambda: [
+            ("clon", ("cell",), np.dtype(np.float64), {}),
+            ("clat", ("cell",), np.dtype(np.float64), {}),
+        ],
     )
+    monkeypatch.setattr(_netcdf, "_icon_field_chunk", tracking_chunk)
 
     _netcdf.write_icon_grid(grid, tmp_path / "lifetime.nc")

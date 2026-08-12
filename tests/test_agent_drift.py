@@ -17,6 +17,7 @@ from grid_generator import (
     Region,
     TorusGridSpec,
     generate_grid,
+    generate_grid_to_netcdf,
 )
 from grid_generator.planar import RaggedOrthogonalGridSpec, StretchedTorusGridSpec
 
@@ -130,6 +131,7 @@ EXPECTED_NETCDF_VARIABLE_DIMS = {
     "parent_vertex_index": ("vertex",),
     "phys_cell_id": ("cell",),
     "phys_edge_id": ("edge",),
+    "quadrilateral_area": ("edge",),
     "refin_c_ctrl": ("cell",),
     "refin_e_ctrl": ("edge",),
     "refin_v_ctrl": ("vertex",),
@@ -140,7 +142,9 @@ EXPECTED_NETCDF_VARIABLE_DIMS = {
     "vertex_of_cell": ("nv", "cell"),
     "vertices_of_vertex": ("ne", "vertex"),
     "vlat": ("vertex",),
+    "vlat_vertices": ("vertex", "ne"),
     "vlon": ("vertex",),
+    "vlon_vertices": ("vertex", "ne"),
     "zonal_normal_dual_edge": ("edge",),
     "zonal_normal_primal_edge": ("edge",),
 }
@@ -259,8 +263,8 @@ def test_release_metadata_matches_latest_changelog_entry():
     "spec",
     [
         GlobalGridSpec(root=1, bisections=0),
-        TorusGridSpec(nx=4, ny=3, edge_length=1.0),
-        StretchedTorusGridSpec(nx=4, ny=3, edge_length=1.0, stretch_y=1.1),
+        TorusGridSpec(nx=4, ny=4, edge_length=1.0),
+        StretchedTorusGridSpec(nx=4, ny=4, edge_length=1.0, stretch_y=1.1),
         ChannelGridSpec(nx=3, ny=2, edge_length=1.0),
         ParallelogramGridSpec(nx=3, ny=2, edge_length=1.0),
         RaggedOrthogonalGridSpec(nx=3, ny=2, dx=1.0, dy=1.0),
@@ -279,7 +283,11 @@ def test_release_metadata_matches_latest_changelog_entry():
 def test_all_public_grid_specs_export_to_netcdf(spec, tmp_path):
     netcdf4 = pytest.importorskip("netCDF4")
     grid = generate_grid(spec, options={"max_cells": None})
-    path = grid.to_netcdf(tmp_path / f"{grid.name}.nc")
+    path = generate_grid_to_netcdf(
+        spec,
+        tmp_path / f"{grid.name}.nc",
+        max_cells=None,
+    )
 
     with netcdf4.Dataset(path) as dataset:
         assert dataset.dimensions["cell"].size == grid.dims["cell"]

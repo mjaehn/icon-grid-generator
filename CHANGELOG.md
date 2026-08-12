@@ -2,6 +2,64 @@
 
 ## Unreleased
 
+## 0.8.1 - 2026-08-12
+
+- Document installation with uv for package users and contributors.
+
+## 0.8.0 - 2026-08-12
+
+- Route every grid family through one validated, chunked, atomic
+  `generate_grid_to_netcdf()` pipeline while preserving `IconGrid.to_netcdf()`
+  for already-materialized grids.
+- Generate limited-area files from the same compact, resumable global parent
+  stages used by large global exports, selecting regions in bounded chunks and
+  avoiding a complete parent `IconGrid`.
+- Compute non-global NetCDF-only coordinate bounds, connectivity conversions,
+  metrics, Cartesian fields, and compatibility fields by entity chunk.
+- Replace planar cell/edge Python object graphs with deterministic preallocated
+  and array-based builders while preserving established topology ordering.
+- Publish in-memory-grid NetCDF writes atomically and retain failed `.partial`
+  files for diagnosis.
+
+## 0.7.0 - 2026-08-12
+
+- Make `generate_grid_to_netcdf()` the consistent file-oriented entry point for
+  every public grid spec, with the same direct option overrides as
+  `generate_grid()` and automatic compact streaming for large global grids.
+- Centralize request preparation, `IconGrid` pipeline assembly, and NetCDF
+  variable schema ownership while removing the redundant stateless writer
+  wrapper.
+- Make circumradius-based regional selection independent of the Cartesian
+  display radius, preserving topology and UUID identity across display scales.
+- Preserve planar domain extents and periodic layout when exporting cut grids.
+- Keep the module-level `grid_uuid()` helper consistent with generated R3+
+  UUIDs and with `sphere_radius` supplied through an options mapping.
+- Extend `check_grid()` structural validation to verify cell/edge incidence and
+  reciprocal `cell_edges`/`edge_cells` tables.
+- Write physical `domain_length` and `domain_height` geometry attributes for
+  channel, parallelogram, and ragged planar grids instead of spherical fallback
+  dimensions.
+- Make rectangular, independently wrapped x/y periods the default for regular
+  and stretched planar tori. The default requires an even `ny`; explicitly use
+  `periodic_layout="skew"` for the coupled legacy lattice and odd row counts.
+  The layout is recorded in metadata and grid identity.
+- Use equal-arc great-circle subdivision for every `R<n>B0` root, applying the
+  same spherical construction to roots above two as well as R1/R2.
+  R3+ UUID payloads identify the corrected construction; unchanged R1/R2 UUIDs
+  are preserved.
+- Make circumcenter/circumradius regional inclusion the default while
+  retaining explicit center and center-or-vertex alternatives.
+- Use a 2,000-iteration limit for default regional spring relaxation;
+  convergence stopping remains active and callers can request a lower cap.
+- Include the established `quadrilateral_area`, `vlon_vertices`, and `vlat_vertices`
+  compatibility variables in the default full NetCDF schema.
+- Export spherical limited-area and cut grids with ICON's spherical
+  `grid_geometry=1`, separating strict regional behavior into an
+  `open_boundary` attribute so ICON does not treat them as planar channels.
+- Emit the documented ICON geometry codes for planar tori (`2`), channels
+  (`3`), and general planar grids (`4`), including matching Cartesian and
+  metric handling.
+
 ## 0.6.2 - 2026-08-09
 
 - Make accelerated spring reductions deterministic across Numba thread counts

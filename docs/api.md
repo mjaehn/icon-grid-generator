@@ -2,7 +2,8 @@
 
 ## Everyday API
 
-Most users import only `generate_grid`:
+Choose the entry point by the result you need. Use `generate_grid()` when you
+want an in-memory object for analysis or reuse:
 
 ```python
 from grid_generator import generate_grid
@@ -10,6 +11,22 @@ from grid_generator import generate_grid
 grid = generate_grid("R2B4")
 grid.to_netcdf("icon_grid_R02B04.nc")
 ```
+
+Use `generate_grid_to_netcdf()` when the file itself is the result:
+
+```python
+from grid_generator import TorusGridSpec, generate_grid_to_netcdf
+
+generate_grid_to_netcdf(
+    TorusGridSpec(nx=12, ny=6, edge_length=1_000.0),
+    "torus.nc",
+)
+```
+
+Both entry points accept every public grid spec and the same grid options.
+`IconGrid.to_netcdf()` is a conversion method for an object already in memory;
+`generate_grid_to_netcdf()` owns generation and chooses the appropriate writing
+strategy.
 
 The root package exports the primary grid specifications and generators:
 
@@ -28,8 +45,11 @@ from grid_generator import (
 )
 ```
 
-For global grids whose complete in-memory `IconGrid` would exceed available
-memory, use the export-first `generate_grid_to_netcdf` path:
+Use the file-oriented path whenever the generated `IconGrid` is not itself
+needed. It validates every grid family through one entry point, computes
+NetCDF-only fields in chunks, and publishes the completed file atomically.
+Global grids whose complete `IconGrid` would exceed the base-stage budget use
+compact export-first generation:
 
 ```py
 from grid_generator import generate_grid_to_netcdf
@@ -37,26 +57,35 @@ from grid_generator import generate_grid_to_netcdf
 generate_grid_to_netcdf(
     "R2B8",
     "icon_grid_R02B08.nc",
-    options={"max_cells": None, "accelerator": "numba"},
+    max_cells=None,
+    accelerator="numba",
     chunk_size=1_000_000,
     work_dir="icon-grid-R2B08-work",
     fields="reduced",
 )
 ```
 
-This global-only path keeps compact staged topology, checkpoints completed
-bisection levels, and writes export-only fields in bounded chunks. New output is
-published atomically only after the NetCDF file closes successfully; an existing
-output remains in place until then. High-resolution streaming requires the
-`accelerate` extra. The
-optional-dependency-free NumPy fallback remains available through
-`generate_grid` for grids that fit in memory.
+For large global grids this path keeps compact staged topology and checkpoints
+completed bisection levels. Limited-area requests use the same mechanism for
+their global construction parent, then select cells in `chunk_size` batches and
+materialize only the regional result. This removes the complete global parent
+`IconGrid` from the regional peak. High-resolution global stages, including
+those used by a limited-area request, require the `accelerate` extra.
+
+Planar requests share the same chunked NetCDF writer and use array-based
+geometry/topology construction without per-entity Python containers. They have
+no recursive refinement stages, so `work_dir` and `resume` have no work to do.
+`chunk_size` applies to every family; `work_dir` and `resume` apply whenever a
+global or limited-area request needs multilevel compact stages. Grid options may
+be supplied through `options`, or directly as keywords as above; direct
+keywords take precedence.
 
 If `work_dir` is omitted, checkpoints are stored in a hidden directory beside
 the requested output file. For large grids, put the output or an explicit
 `work_dir` on disk-backed scratch storage rather than a memory-backed temporary
 filesystem. Set `resume=False` to ignore existing checkpoints. `chunk_size`
-limits export-only work arrays, but does not partition the compact core topology.
+limits regional-selection and export-only work arrays, but does not partition
+the compact core topology or the final regional/planar topology.
 Checkpoint manifests atomically select immutable array snapshots; an interrupted
 overwrite therefore leaves the preceding completed snapshot resumable.
 If writing fails, the requested output is not published; the `.partial` file is
@@ -81,18 +110,22 @@ in-memory workflow with sufficient memory.
 
 ### NetCDF field profiles
 
-Both `grid.to_netcdf(..., fields=...)` and
-`generate_grid_to_netcdf(..., fields=...)` accept the same selector. The
-default is the complete schema.
+Both `grid.to_netcdf(..., fields=...)` and the file-oriented
+`generate_grid_to_netcdf(..., fields=...)` accept the same selector. The default
+is the complete schema. They share the same canonical chunked, atomic writer;
+the difference is whether the caller already owns an in-memory `IconGrid`.
 
 | Profile | Fields | Consumer scope | Approximate R2B12 payload |
 | --- | ---: | --- | ---: |
-| `"full"` | 85 | Complete schema for general exchange | 1,047.5 GiB |
+| `"full"` | 88 | Complete schema for general exchange | about 1,122.5 GiB |
 | `"reduced"` | 46 | Union required by standard ICON and icon4py global-grid readers | 485 GiB |
 | `"icon"` | 38 | Standard ICON triangular-grid importer | 410 GiB |
 | `"icon4py"` | 26 | icon4py spherical `GridManager` | 337.5 GiB |
 
-The reduced and ICON profiles omit the complete Cartesian bundle so ICON uses
+The full profile includes the three established compatibility fields
+`quadrilateral_area`, `vlon_vertices`, and `vlat_vertices`; the first is an
+all-zero compatibility placeholder used by established grid descriptions. The
+reduced and ICON profiles omit the complete Cartesian bundle so ICON uses
 its existing reconstruction fallback; a partial Cartesian bundle is not
 emitted. These profiles cover the standard global readers, not every ocean,
 coupling, output-copying, remapping, or institutional tool. Use `"full"` for
@@ -121,9 +154,14 @@ work rather than materializing the complete schema first.
 
 - `GlobalGridSpec` describes spherical ICON `R<n>B<k>` grids. Strings such as
   `"R2B4"` are shorthand for this common path.
-- `LimitedAreaGridSpec(parent=..., region=..., boundary_depth=...)` extracts a
-  compact regional grid from a generated global parent.
-- `TorusGridSpec` describes planar doubly periodic triangular torus grids.
+- `LimitedAreaGridSpec(parent=..., region=..., selection=..., boundary=...)`
+  selects at the preceding global bisection level and refines the compact
+  region once by default. `construction="cut_final"` selects directly from the
+  requested final-resolution parent.
+- `TorusGridSpec` describes planar doubly periodic triangular torus grids. Its
+  default `periodic_layout="rectangular"` wraps x and y independently and
+  requires an even `ny`; `periodic_layout="skew"` retains a coupled lattice
+  and permits odd row counts.
 - `ChannelGridSpec` describes a planar triangular channel with open boundaries
   in one direction and periodic boundaries in the other.
 - `ParallelogramGridSpec` describes a skewed planar triangular parallelogram.
@@ -139,10 +177,12 @@ from grid_generator.planar import RaggedOrthogonalGridSpec, StretchedTorusGridSp
 | Object | Parameters |
 | --- | --- |
 | `GlobalGridSpec` | `root`, `bisections`, optional `name` |
-| `TorusGridSpec` | `nx`, `ny`, `edge_length`, optional `name` |
+| `TorusGridSpec` | `nx`, `ny`, `edge_length`, optional `name`, `periodic_layout` |
 | `ChannelGridSpec` | `nx`, `ny`, `edge_length`, optional `name` |
 | `ParallelogramGridSpec` | `nx`, `ny`, `edge_length`, optional `shear`, `name` |
-| `LimitedAreaGridSpec` | `parent`, `region`, optional `boundary_depth`, `name` |
+| `StretchedTorusGridSpec` | `nx`, `ny`, `edge_length`, optional `stretch_x`, `stretch_y`, `name`, `periodic_layout` |
+| `RaggedOrthogonalGridSpec` | `nx`, `ny`, `dx`, `dy`, optional `raggedness`, `name` |
+| `LimitedAreaGridSpec` | `parent`, `region`, optional `boundary_depth`, `construction`, `selection`, `boundary`, `local_optimization_iterations`, `name` |
 
 Use `generate_grid("R2B4")` for the common global-grid case. Use explicit spec
 objects when the grid family has parameters beyond the standard `R<n>B<k>`
@@ -152,10 +192,10 @@ Planar counts and boundary conditions differ by family:
 
 | Spec | Minimum size | Boundary condition |
 | --- | --- | --- |
-| `TorusGridSpec` | `nx >= 3`, `ny >= 3` | Periodic in both coupled lattice directions |
+| `TorusGridSpec` | `nx >= 3`, `ny >= 3`; default layout requires even `ny` | Independently periodic x/y by default; optional coupled skew layout |
 | `ChannelGridSpec` | `nx >= 3`, `ny >= 2` | Periodic in x, open in y |
 | `ParallelogramGridSpec` | `nx >= 1`, `ny >= 1` | Open |
-| `StretchedTorusGridSpec` | `nx >= 3`, `ny >= 3` | Periodic in both directions; positive x/y stretch |
+| `StretchedTorusGridSpec` | `nx >= 3`, `ny >= 3`; default layout requires even `ny` | Independently periodic x/y by default; positive x/y stretch; optional coupled skew layout |
 | `RaggedOrthogonalGridSpec` | `nx >= 1`, `ny >= 1` | Open; `0 <= raggedness < 0.45` |
 
 The regular planar families interpret `nx` and `ny` as numbers of rectangular
@@ -166,6 +206,18 @@ is expected. The package does not convert another planar unit to metres.
 a dimensionless extra x shift per row height; `raggedness` is a deterministic
 fraction of `dx`/`dy` used to perturb interior vertices.
 
+Every planar specification exposes `domain_length` and `domain_height`. These
+are the periodic extents for tori, the x period and open height for channels,
+and the nominal unperturbed extents for open parallelogram and ragged grids.
+NetCDF export writes these physical values into the geometry attributes
+consumed by ICON; it does not substitute spherical-Earth dimensions for planar
+domains.
+
+Both torus specs record `periodic_layout` in metadata and grid UUID identity.
+Use the rectangular default for consumers that apply a separate minimum image
+to each Cartesian axis. The skew layout is an explicit alternative for coupled
+lattice algorithms or odd `ny`.
+
 ## Regions
 
 Use `Region` constructors for limited-area extraction and cutting:
@@ -173,12 +225,25 @@ Use `Region` constructors for limited-area extraction and cutting:
 - `Region.lonlat_box(lon_min=..., lon_max=..., lat_min=..., lat_max=...)`
 - `Region.circle(lon=..., lat=..., radius_degrees=...)`
 - `Region.rectangle(center_lon=..., center_lat=..., width_degrees=..., height_degrees=..., angle_degrees=...)`
+- `Region.rotated_lonlat_box(pole_lon=..., pole_lat=..., center_lon=..., center_lat=..., half_width_lon=..., half_width_lat=...)`
+
+Regional policies are explicit public values:
+
+- `RegionSelectionOptions(inclusion="circumradius", cleanup="remove_ears", buffer_rings=0)`
+  controls coverage, mask cleanup, and selection expansion. The default uses
+  circumdisk intersection for circles and lon/lat boxes.
+  Use `"overlap"`, `"center"`, or `cleanup="none"` only for an explicitly
+  different coverage/raw-mask interpretation.
+- `OpenBoundaryOptions(metric_closure="clipped", indexing_depth=14, ordering="icon")`
+  controls physical versus mirrored dual closure and ICON boundary indexing.
+  Source ordering is intended for in-memory analysis and cannot be exported as
+  a valid ICON regional NetCDF.
 - `Region.polygon(((lon0, lat0), (lon1, lat1), ...))`
 
-Longitudes and latitudes are in degrees. Region predicates select cells by cell
-center. Circles use great-circle angular distance. Rectangles and polygons use
-a wrapped equirectangular lon/lat projection, so they are intended for regional
-selection rather than exact large-area or polar spherical polygons. For a
+Longitudes and latitudes are in degrees. The default predicate expands circles
+and lon/lat boxes by each cell's spherical circumradius.
+Package-specific oriented rectangles use the analogous expanded local-plane
+predicate, while polygons retain center-or-vertex overlap semantics. For a
 longitude box, `lon_min > lon_max` intentionally selects across the antimeridian.
 
 ## Options
@@ -246,9 +311,10 @@ for tests and visualization.
 
 Planar generation automatically disables the default global optimizer when no
 value was supplied. Passing `optimize_global=True` explicitly for a planar spec
-is rejected; omit it or pass `False`. A `LimitedAreaGridSpec` first generates
-its complete global parent with the same options, so `max_cells`, orientation,
-and global optimization apply to that parent before extraction.
+is rejected; omit it or pass `False`. A default `LimitedAreaGridSpec` generates
+the preceding bisection-level global parent with the same options, compacts the
+selection, and performs the final refinement locally. `max_cells`, orientation,
+and global optimization therefore apply to that construction parent.
 
 `IconGridOptions.fixed_boundary` belongs to the global spring configuration and
 has no practical effect on a closed global mesh. It does not configure
@@ -463,6 +529,32 @@ Consequences that matter in downstream code:
   compatibility and is dimensionless. The in-memory and xarray value remains
   the physical square-metre value. Planar `edgequad_area` is not normalized.
 
+### ICON geometry metadata
+
+`grid_geometry` uses ICON's geometry enum and is independent of whether a mesh
+has an open boundary:
+
+| Grid family | `grid_geometry` | `open_boundary` |
+| --- | ---: | ---: |
+| Global spherical | 1 | absent |
+| Limited-area or cut spherical | 1 | 1 |
+| Planar torus, including stretched torus | 2 | absent |
+| Planar channel | 3 | absent |
+| General planar parallelogram or ragged grid | 4 | absent |
+| Cut of a planar grid | inherited from its source | 1 |
+
+The separate flag matters to ICON: geometry value `3` means planar channel and
+would disable spherical behavior if used for a regional spherical grid. The
+package uses `open_boundary=1` to enable strict regional ordering, metric, and
+missing-neighbor checks while preserving the correct coordinate geometry.
+
+The enum values describe files accurately, but they do not imply that every
+ICON component implements every geometry. In ICON 2024.10 the standard NWP
+least-squares and tangent-plane interpolation dispatch accepts spherical (`1`)
+and planar-torus (`2`) geometry and rejects channel (`3`) and general planar
+(`4`) geometry. Treat the latter families as diagnostic or consumer-specific
+meshes unless the selected model path explicitly supports them.
+
 ## Grid Object
 
 `IconGrid` is the in-memory object returned by `generate_grid`. It exposes:
@@ -490,7 +582,8 @@ print(dataset[["cell_area", "edge_length", "parent_cell_index"]])
 ```
 
 Install the optional xarray dependency with
-`python -m pip install "icon-grid-generator[xarray]"`.
+`python -m pip install "icon-grid-generator[xarray]"`, or add it to an existing
+uv project with `uv add "icon-grid-generator[xarray]"`.
 
 `to_dict()` returns references to the grid's existing NumPy arrays and nested
 dictionaries; it is not a deep copy. Although `IconGrid` and its option/spec
@@ -500,7 +593,8 @@ immutable values, or copy an array explicitly before modifying it.
 `to_netcdf(path, fields="full")` creates missing parent directories and returns
 the resulting `Path`. Its optional `sphere_radius` argument must match the
 radius used during generation; regenerate with the desired `sphere_radius`
-rather than relabeling already computed metrics during export.
+rather than relabeling already computed metrics during export. If no in-memory
+object is needed, call `generate_grid_to_netcdf(spec, path, ...)` directly.
 
 Grid identity is deterministic: equal canonical specs and options produce the
 same UUID. A limited-area grid, cut, or geometry transform also incorporates its
@@ -533,22 +627,28 @@ cut = cut_grid(parent, Region.circle(lon=8.0, lat=47.0, radius_degrees=10.0))
 
 Selection is cell based and deterministic:
 
-- Region predicates test cell centers. Multiple regions are combined by union.
+- The default circumradius policy evaluates spherical cell circumcenters and
+  circumradii, then removes one-neighbor ears. The center-only and
+  center-or-vertex overlap policies are available explicitly. Multiple regions
+  are combined by union.
 - `mode="keep"` retains the selected union. `mode="remove"` takes its
   complement.
-- `boundary_depth=N` then adds `N` cell-neighbor rings. On a remove cut, this
+- `RegionSelectionOptions.buffer_rings=N` then adds `N` cell-neighbor rings.
+  `boundary_depth=N` is the backwards-compatible spelling. On a remove cut, this
   expands the retained complement, not the removed region.
 - `smoothing_depth` does **not** move vertices or smooth geometry. It fills the
   ICON `smooth_c_ctrl` refinement field and records the requested depth as
   metadata for downstream consumers.
-- The result is compacted and reordered from boundary cells inward. Use its
+- The result is compacted and given ICON boundary-control ordering. Use its
   parent-index refinement fields to map values back to the source; do not assume
   that a source cell keeps the same local index.
+- Boundary metrics are recomputed. Clipped duals are the default; the mirrored
+  ghost closure is an explicit option.
 - A selection containing no cells raises `ValueError`.
 
 When passing a `CutGridSpec`, put all cut options in that object; supplying the
 same options again as `cut_grid()` keywords is rejected. `LimitedAreaGridSpec`
-supports one region and `boundary_depth`; `cut_grid()` supports multiple
+supports one region and local final refinement; `cut_grid()` supports multiple
 regions, keep/remove mode, and `smoothing_depth` on an existing grid.
 
 ## Diagnostics And Transforms
@@ -577,9 +677,11 @@ semantics.
 The diagnostic helpers have intentionally narrow meanings:
 
 - `check_grid()` checks core shapes, finite coordinates, index bounds,
-  duplicate edges, boundary presence, and the expected closed-mesh Euler
-  characteristic. `ok=True` is structural validation, not proof of positive
-  areas, correct scientific metrics, or suitability for a numerical scheme.
+  duplicate edges, reciprocal cell/edge incidence, agreement between cell
+  vertices and their edges, boundary presence, and the expected closed-mesh
+  Euler characteristic. `ok=True` is structural validation, not proof of
+  positive areas, correct scientific metrics, or suitability for a numerical
+  scheme.
 - `grid_statistics()` summarizes counts plus extrema and means of existing area
   and edge-length fields.
 - `triangle_properties()` applies the Euclidean cosine rule to stored edge
@@ -634,8 +736,10 @@ The following names are available directly from `grid_generator`:
 - `IconGrid`
 - `IconGridOptions`
 - `LimitedAreaGridSpec`
+- `OpenBoundaryOptions`
 - `ParallelogramGridSpec`
 - `Region`
+- `RegionSelectionOptions`
 - `TorusGridSpec`
 - `generate_grid`
 - `generate_grid_to_netcdf`

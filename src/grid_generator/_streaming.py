@@ -72,8 +72,12 @@ class _CompactGlobalGrid:
         return self.spec.name
 
     @property
-    def metadata(self) -> dict[str, int]:
-        return {"grid_geometry": 1}
+    def metadata(self) -> dict[str, Any]:
+        # Keep the compact value usable anywhere a generated global parent is
+        # needed without retaining the parent's derived geometry arrays.
+        from . import grid_generator as gg
+
+        return gg._metadata(self.spec, self.options)
 
     @property
     def icon_connectivity(self) -> dict[str, np.ndarray]:
@@ -118,7 +122,9 @@ class _CheckpointStore:
                 return None
 
         def array(name: str) -> np.ndarray:
-            filename = f"{snapshot}.{name}.npy" if snapshot is not None else f"{name}.npy"
+            filename = (
+                f"{snapshot}.{name}.npy" if snapshot is not None else f"{name}.npy"
+            )
             return np.load(stage / filename, mmap_mode="r", allow_pickle=False)
 
         try:
@@ -237,14 +243,50 @@ def generate_global_grid_to_netcdf(
         or chunk_size <= 0
     ):
         raise ValueError("chunk_size must be a positive integer")
-    base_bisection = _in_memory_base_bisection(spec)
     if spec.expected_cells <= DEFAULT_IN_MEMORY_BASE_CELLS:
+        from . import _netcdf
         from . import grid_generator as gg
 
-        return gg.generate_grid(spec, options).to_netcdf(
-            path,
+        grid = gg._generate_resolved_grid(spec, options)
+        return _netcdf.write_icon_grid(
+            grid,
+            output_path,
             fields=selected_fields,
+            chunk_size=chunk_size,
         )
+    compact = compact_global_grid_for_export(
+        spec,
+        options,
+        output_path,
+        work_dir=work_dir,
+        resume=resume,
+    )
+    return _write_compact_global_grid(
+        compact,
+        output_path,
+        chunk_size=chunk_size,
+        selected_fields=selected_fields,
+    )
+
+
+def compact_global_grid_for_export(
+    spec: Any,
+    options: Any,
+    path: str | Path,
+    *,
+    work_dir: str | Path | None = None,
+    resume: bool = True,
+    final_provenance: bool = True,
+) -> _CompactGlobalGrid:
+    """Build a compact global grid for another file-oriented grid family.
+
+    Small parents are compacted immediately. Parents above the in-memory base
+    budget use the same accelerated, checkpointed stages as direct global
+    export, with checkpoints rooted beside the requested final output unless a
+    work directory was supplied explicitly.
+    """
+    output_path = Path(path)
+    base_bisection = _in_memory_base_bisection(spec)
     if base_bisection is None:
         raise ValueError(
             "export-first generation cannot bound the initial root stage; "
@@ -253,34 +295,31 @@ def generate_global_grid_to_netcdf(
             "acceptable, or use the in-memory generate_grid workflow with "
             "sufficient memory"
         )
-    if not _accelerated.should_use_numba(options.accelerator, spec.expected_cells):
-        raise ModuleNotFoundError(
-            "streamed high-resolution generation requires installing the "
-            "'accelerate' extra and using accelerator='auto' or 'numba'"
-        )
-    from . import grid_generator as gg
+    checkpoint_store = None
+    if spec.expected_cells > DEFAULT_IN_MEMORY_BASE_CELLS:
+        if not _accelerated.should_use_numba(options.accelerator, spec.expected_cells):
+            raise ModuleNotFoundError(
+                "streamed high-resolution generation requires installing the "
+                "'accelerate' extra and using accelerator='auto' or 'numba'"
+            )
+        from . import grid_generator as gg
 
-    checkpoint_root = (
-        Path(work_dir)
-        if work_dir is not None
-        else output_path.parent / f".{output_path.name}.work"
-    )
-    configuration_spec = gg.GlobalGridSpec(root=spec.root, bisections=0)
-    checkpoint_store = _CheckpointStore(
-        checkpoint_root,
-        gg._spec_uuid(configuration_spec, options),
-    )
-    compact = _generate_compact_global_grid(
+        checkpoint_root = (
+            Path(work_dir)
+            if work_dir is not None
+            else output_path.parent / f".{output_path.name}.work"
+        )
+        configuration_spec = gg.GlobalGridSpec(root=spec.root, bisections=0)
+        checkpoint_store = _CheckpointStore(
+            checkpoint_root,
+            gg._spec_uuid(configuration_spec, options),
+        )
+    return _generate_compact_global_grid(
         spec,
         options,
         checkpoint_store=checkpoint_store,
         resume=resume,
-    )
-    return _write_compact_global_grid(
-        compact,
-        output_path,
-        chunk_size=chunk_size,
-        selected_fields=selected_fields,
+        final_provenance=final_provenance,
     )
 
 
@@ -299,6 +338,7 @@ def _generate_compact_global_grid(
     *,
     checkpoint_store: _CheckpointStore | None = None,
     resume: bool = True,
+    final_provenance: bool = True,
 ) -> _CompactGlobalGrid:
     """Generate staged global topology while shedding derived parent fields."""
     from . import grid_generator as gg
@@ -314,6 +354,7 @@ def _generate_compact_global_grid(
             if (
                 compact is not None
                 and bisection == spec.bisections
+                and final_provenance
                 and compact.provenance is None
             ):
                 # Intermediate checkpoints omit export-only parent mappings. They
@@ -333,7 +374,7 @@ def _generate_compact_global_grid(
         compact = _refine_compact_global_grid(
             compact,
             child_spec,
-            terminal=bisection == spec.bisections,
+            terminal=(bisection == spec.bisections and final_provenance),
         )
         if checkpoint_store is not None:
             checkpoint_store.save(compact)
@@ -675,148 +716,6 @@ def _write_compact_global_grid(
     return path
 
 
-def _icon_variable_definitions() -> list[
-    tuple[str, tuple[str, ...], np.dtype[Any], dict[str, Any]]
-]:
-    float64 = np.dtype(np.float64)
-    int32 = np.dtype(np.int32)
-    definitions: list[tuple[str, tuple[str, ...], np.dtype[Any], dict[str, Any]]] = []
-
-    def add(
-        name: str,
-        dims: tuple[str, ...],
-        dtype: np.dtype[Any],
-        attrs: dict[str, Any] | None = None,
-    ) -> None:
-        definitions.append((name, dims, dtype, attrs or {}))
-
-    radians = {"units": "radian"}
-    for name, dims in (
-        ("clon", ("cell",)),
-        ("clat", ("cell",)),
-        ("clon_vertices", ("cell", "nv")),
-        ("clat_vertices", ("cell", "nv")),
-        ("vlon", ("vertex",)),
-        ("vlat", ("vertex",)),
-        ("elon", ("edge",)),
-        ("elat", ("edge",)),
-        ("elon_vertices", ("edge", "no")),
-        ("elat_vertices", ("edge", "no")),
-        ("lon_cell_centre", ("cell",)),
-        ("lat_cell_centre", ("cell",)),
-        ("longitude_vertices", ("vertex",)),
-        ("latitude_vertices", ("vertex",)),
-        ("lon_edge_centre", ("edge",)),
-        ("lat_edge_centre", ("edge",)),
-    ):
-        add(name, dims, float64, radians)
-
-    for name, dims in (
-        ("edge_of_cell", ("nv", "cell")),
-        ("vertex_of_cell", ("nv", "cell")),
-        ("neighbor_cell_index", ("nv", "cell")),
-        ("adjacent_cell_of_edge", ("nc", "edge")),
-        ("edge_vertices", ("nc", "edge")),
-        ("cells_of_vertex", ("ne", "vertex")),
-        ("edges_of_vertex", ("ne", "vertex")),
-        ("vertices_of_vertex", ("ne", "vertex")),
-    ):
-        add(name, dims, int32)
-
-    add("cell_area", ("cell",), float64, {"units": "m2"})
-    add("dual_area", ("vertex",), float64, {"units": "m2"})
-    add("cell_area_p", ("cell",), float64, {"units": "m2"})
-    add("dual_area_p", ("vertex",), float64, {"units": "m2"})
-    add("edge_length", ("edge",), float64, {"units": "m"})
-    add("dual_edge_length", ("edge",), float64, {"units": "m"})
-    add("edge_cell_distance", ("nc", "edge"), float64, {"units": "m"})
-    add("edge_vert_distance", ("nc", "edge"), float64, {"units": "m"})
-    add(
-        "edgequad_area",
-        ("edge",),
-        float64,
-        {
-            "units": "1",
-            "normalization": "physical edge quadrilateral area divided by sphere_radius squared",
-        },
-    )
-    add("orientation_of_normal", ("nv", "cell"), int32)
-    add("edge_system_orientation", ("edge",), int32)
-    add("edge_orientation", ("ne", "vertex"), int32)
-
-    for name, dims in (
-        ("refin_c_ctrl", ("cell",)),
-        ("refin_e_ctrl", ("edge",)),
-        ("refin_v_ctrl", ("vertex",)),
-        ("start_idx_c", ("max_chdom", "cell_grf")),
-        ("end_idx_c", ("max_chdom", "cell_grf")),
-        ("start_idx_e", ("max_chdom", "edge_grf")),
-        ("end_idx_e", ("max_chdom", "edge_grf")),
-        ("start_idx_v", ("max_chdom", "vert_grf")),
-        ("end_idx_v", ("max_chdom", "vert_grf")),
-    ):
-        add(name, dims, int32)
-
-    add("cell_elevation", ("cell",), float64, {"units": "m"})
-    add("edge_elevation", ("edge",), float64, {"units": "m"})
-    add("cell_sea_land_mask", ("cell",), int32)
-    add("edge_sea_land_mask", ("edge",), int32)
-
-    meters = {"units": "meters"}
-    for name, dims, dtype, attrs in (
-        ("cartesian_x_vertices", ("vertex",), float64, meters),
-        ("cartesian_y_vertices", ("vertex",), float64, meters),
-        ("cartesian_z_vertices", ("vertex",), float64, meters),
-        ("cell_circumcenter_cartesian_x", ("cell",), float64, meters),
-        ("cell_circumcenter_cartesian_y", ("cell",), float64, meters),
-        ("cell_circumcenter_cartesian_z", ("cell",), float64, meters),
-        ("edge_middle_cartesian_x", ("edge",), float64, meters),
-        ("edge_middle_cartesian_y", ("edge",), float64, meters),
-        ("edge_middle_cartesian_z", ("edge",), float64, meters),
-        ("phys_cell_id", ("cell",), int32, {}),
-        ("phys_edge_id", ("edge",), int32, {}),
-        ("cell_index", ("cell",), int32, {}),
-        ("edge_index", ("edge",), int32, {}),
-        ("vertex_index", ("vertex",), int32, {}),
-        ("edge_dual_middle_cartesian_x", ("edge",), float64, meters),
-        ("edge_dual_middle_cartesian_y", ("edge",), float64, meters),
-        ("edge_dual_middle_cartesian_z", ("edge",), float64, meters),
-    ):
-        add(name, dims, dtype, attrs)
-
-    for name in (
-        "edge_primal_normal_cartesian_x",
-        "edge_primal_normal_cartesian_y",
-        "edge_primal_normal_cartesian_z",
-        "edge_dual_normal_cartesian_x",
-        "edge_dual_normal_cartesian_y",
-        "edge_dual_normal_cartesian_z",
-    ):
-        add(name, ("edge",), float64, meters)
-    for name in (
-        "zonal_normal_primal_edge",
-        "meridional_normal_primal_edge",
-        "zonal_normal_dual_edge",
-        "meridional_normal_dual_edge",
-    ):
-        add(name, ("edge",), float64, radians)
-
-    for name, dims in (
-        ("parent_cell_index", ("cell",)),
-        ("parent_cell_type", ("cell",)),
-        ("edge_parent_type", ("edge",)),
-        ("parent_edge_index", ("edge",)),
-        ("parent_vertex_index", ("vertex",)),
-        ("child_cell_index", ("no", "cell")),
-        ("child_cell_id", ("cell",)),
-        ("child_edge_index", ("no", "edge")),
-        ("child_edge_id", ("edge",)),
-    ):
-        add(name, dims, int32)
-
-    return definitions
-
-
 def _create_icon_variables(
     dataset: Any,
     selected_fields: frozenset[str],
@@ -825,7 +724,7 @@ def _create_icon_variables(
     from . import _netcdf
 
     variables: dict[str, Any] = {}
-    for name, dims, dtype, attrs in _icon_variable_definitions():
+    for name, dims, dtype, attrs in _netcdf._icon_variable_definitions():
         if name not in selected_fields:
             continue
         variable = dataset.createVariable(name, dtype, dims)
@@ -1221,7 +1120,8 @@ def _write_vertices_of_vertex(
     grid: _CompactGlobalGrid,
     chunk_size: int,
 ) -> None:
-    if "vertices_of_vertex" not in variables:
+    names = {"vertices_of_vertex", "vlon_vertices", "vlat_vertices"}
+    if names.isdisjoint(variables):
         return
     from . import grid_generator as gg
 
@@ -1241,8 +1141,28 @@ def _write_vertices_of_vertex(
         v2v,
         accelerator=grid.options.accelerator,
     )
+    needs_bounds = "vlon_vertices" in variables or "vlat_vertices" in variables
+    if needs_bounds:
+        vertex_lon, vertex_lat = gg._lon_lat(grid.vertices)
     for section in _chunk_slices(grid.dims["vertex"], chunk_size):
-        variables["vertices_of_vertex"][:, section] = v2v[section].T
+        values = v2v[section]
+        if "vertices_of_vertex" in variables:
+            variables["vertices_of_vertex"][:, section] = values.T
+        if needs_bounds:
+            valid = values > 0
+            indices = np.maximum(values - 1, 0)
+            if "vlon_vertices" in variables:
+                variables["vlon_vertices"][section, :] = np.where(
+                    valid,
+                    np.radians(vertex_lon[indices]),
+                    0.0,
+                )
+            if "vlat_vertices" in variables:
+                variables["vlat_vertices"][section, :] = np.where(
+                    valid,
+                    np.radians(vertex_lat[indices]),
+                    0.0,
+                )
 
 
 def _write_cells_of_vertex(
@@ -1544,6 +1464,7 @@ def _write_static_fields(
         ("edge_elevation", "edge"),
         ("cell_sea_land_mask", "cell"),
         ("edge_sea_land_mask", "edge"),
+        ("quadrilateral_area", "edge"),
     ):
         if name in variables:
             for section in _chunk_slices(grid.dims[dimension], chunk_size):
@@ -1672,7 +1593,21 @@ def _write_hierarchy_fields(
         return
     provenance = grid.provenance
     if provenance is None:
-        raise RuntimeError("streamed global export requires final-stage provenance")
+        if grid.spec.bisections != 0:
+            raise RuntimeError("streamed global export requires final-stage provenance")
+        for name, dimension in (
+            ("parent_cell_index", "cell"),
+            ("parent_cell_type", "cell"),
+            ("edge_parent_type", "edge"),
+            ("parent_edge_index", "edge"),
+            ("parent_vertex_index", "vertex"),
+        ):
+            if name not in variables:
+                continue
+            for section in _chunk_slices(grid.dims[dimension], chunk_size):
+                variables[name][section] = 0
+        _write_child_hierarchy_fields(variables, grid, chunk_size)
+        return
     _write_parent_hierarchy_fields(variables, provenance, chunk_size)
     _write_child_hierarchy_fields(variables, grid, chunk_size)
 

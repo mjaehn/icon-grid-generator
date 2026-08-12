@@ -8,11 +8,13 @@ grids without depending on ICON model runtimes or stencil frameworks.
 ## What It Provides
 
 - Global spherical ICON `R<n>B<k>` grids.
-- Planar torus and open planar triangular grids for local experiments.
+- Rectangular-periodic planar tori and open planar triangular grids for local
+  experiments; coupled skew tori remain an explicit option.
 - Limited-area grids extracted from generated global parent grids.
 - ICON-style NetCDF export when the optional `netCDF4` dependency is installed.
-- Export-first global NetCDF generation with resumable disk checkpoints for
-  grids too large to retain as a complete in-memory object.
+- One chunked, atomic file-oriented NetCDF generation API for every grid family,
+  with resumable disk checkpoints for large global grids and limited-area
+  construction parents.
 - `full`, `reduced`, `icon`, and `icon4py` NetCDF field profiles plus exact
   custom field selection.
 - In-memory geometry, topology, connectivity, metric, and refinement arrays for
@@ -20,7 +22,17 @@ grids without depending on ICON model runtimes or stencil frameworks.
 
 ## Basic Usage
 
-Install `icon-grid-generator[netcdf]` before running this NetCDF example.
+Install `icon-grid-generator[netcdf]` before running this NetCDF example:
+
+```bash
+python -m pip install "icon-grid-generator[netcdf]"
+```
+
+With [uv](https://docs.astral.sh/uv/), add it to an existing project instead:
+
+```bash
+uv add "icon-grid-generator[netcdf]"
+```
 
 ```python
 from grid_generator import generate_grid
@@ -40,6 +52,12 @@ For high-resolution global grids, install the optional Numba acceleration path:
 python -m pip install "icon-grid-generator[accelerate,netcdf]"
 ```
 
+Or with uv:
+
+```bash
+uv add "icon-grid-generator[accelerate,netcdf]"
+```
+
 Without `accelerate`, `generate_grid()` with `accelerator="auto"` uses the
 correct NumPy fallback, but large-grid runtime is substantially higher. The
 export-first high-resolution path fails early instead of selecting that
@@ -51,8 +69,9 @@ memory, and storage requirements.
 
 | Goal | Use |
 | --- | --- |
-| Standard spherical grid file | `generate_grid("R2B4")` |
-| Large global grid file | `generate_grid_to_netcdf("R2B8", ...)` |
+| In-memory grid for analysis | `generate_grid("R2B4")` |
+| Any grid written directly | `generate_grid_to_netcdf(spec, path)` |
+| Large global or LAM file | `generate_grid_to_netcdf(spec, path, ...)` |
 | Raw topology checks | `generate_grid("R2B4", optimize_global=False)` |
 | Periodic planar experiment | `TorusGridSpec(...)` |
 | Regional extract from a global parent | `LimitedAreaGridSpec(...)` |

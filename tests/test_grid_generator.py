@@ -2129,7 +2129,7 @@ def test_private_optimization_helpers_cover_boundary_and_projection_branches():
     with pytest.raises(ValueError, match="global"):
         optimize_global_grid(grid, {"method": "spring", "iterations": 1})
 
-    torus = generate_grid(TorusGridSpec(nx=4, ny=3, edge_length=1.0))
+    torus = generate_grid(TorusGridSpec(nx=4, ny=4, edge_length=1.0))
     optimized_torus = optimize_grid(
         torus,
         OptimizationOptions(iterations=1, fixed_boundary=False, target_edge_length=1.0),
@@ -2176,6 +2176,21 @@ def test_root_refinement_with_face_interior_vertices():
     assert grid.dims == {"cell": 180, "vertex": 92, "edge": 270}
     assert np.allclose(np.linalg.norm(grid.vertices, axis=1), 1.0)
     assert_outward_cells(grid)
+
+
+def test_root_refinement_subdivides_icosahedron_edges_by_equal_arc_length():
+    base_vertices, base_faces = gg._icosahedron()
+    vertices, _, _ = gg._sadourny_root_grid(4)
+    first, second = map(int, base_faces[0, :2])
+    expected = [
+        gg._great_circle_interpolate(base_vertices[first], base_vertices[second], cut / 4)
+        for cut in range(1, 4)
+    ]
+
+    for point in expected:
+        assert np.max(vertices @ point) == pytest.approx(1.0, abs=2.0e-15)
+
+    assert generate_grid("R03B00").metadata["root_subdivision"] == "great_circle"
 
 
 def test_defensive_edge_count_mismatch_check(monkeypatch):

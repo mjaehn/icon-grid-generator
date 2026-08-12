@@ -49,10 +49,12 @@ def test_transforms_keep_planar_cut_grids_planar():
     diffused = diffuse_grid(cut, DiffusionOptions(iterations=1, fixed_boundary=False))
 
     assert cut.metadata["grid_geometry"] == 3
-    assert cut.metadata["source_grid_geometry"] == 2
+    assert cut.metadata["source_grid_geometry"] == 3
+    assert cut.metadata["open_boundary"] == 1
     for transformed in (optimized, diffused):
         assert transformed.metadata["grid_geometry"] == 3
-        assert transformed.metadata["source_grid_geometry"] == 2
+        assert transformed.metadata["source_grid_geometry"] == 3
+        assert transformed.metadata["open_boundary"] == 1
         assert np.array_equal(transformed.cells, cut.cells)
         assert np.array_equal(transformed.edges, cut.edges)
         assert np.allclose(transformed.vertices[:, 2], cut.vertices[:, 2])
@@ -68,7 +70,10 @@ def test_transforms_keep_spherical_cut_grids_spherical():
 
     optimized = optimize_grid(cut, OptimizationOptions(iterations=1, fixed_boundary=False))
 
+    assert cut.metadata["grid_geometry"] == 1
     assert cut.metadata["source_grid_geometry"] == 1
+    assert cut.metadata["open_boundary"] == 1
+    assert optimized.metadata["grid_geometry"] == 1
     assert optimized.metadata["source_grid_geometry"] == 1
     assert np.array_equal(optimized.cells, cut.cells)
     assert np.array_equal(optimized.edges, cut.edges)
@@ -78,7 +83,7 @@ def test_transforms_keep_spherical_cut_grids_spherical():
 
 
 def test_periodic_cut_transforms_reuse_parent_lattice_geometry():
-    parent = generate_grid(TorusGridSpec(nx=6, ny=5, edge_length=1.0))
+    parent = generate_grid(TorusGridSpec(nx=6, ny=6, edge_length=1.0))
     cut = cut_grid(
         parent,
         Region.lonlat_box(
@@ -102,7 +107,7 @@ def test_periodic_cut_transforms_reuse_parent_lattice_geometry():
 
 
 def test_nested_planar_cut_retains_ultimate_geometry_family():
-    parent = generate_grid(TorusGridSpec(nx=6, ny=5, edge_length=1.0))
+    parent = generate_grid(TorusGridSpec(nx=6, ny=6, edge_length=1.0))
     first = cut_grid(
         parent,
         Region.lonlat_box(
@@ -127,8 +132,10 @@ def test_nested_planar_cut_retains_ultimate_geometry_family():
         DiffusionOptions(iterations=1, fixed_boundary=False),
     )
 
-    assert second.metadata["parent_grid_geometry"] == 3
+    assert second.metadata["parent_grid_geometry"] == 2
     assert second.metadata["source_grid_geometry"] == 2
+    assert second.metadata["grid_geometry"] == 2
+    assert second.metadata["open_boundary"] == 1
     assert transformed.geometry_spec is parent.spec
     assert np.allclose(transformed.vertices[:, 2], second.vertices[:, 2])
 
@@ -157,7 +164,7 @@ def test_geometry_postprocessing_rejects_invalid_option_objects():
 
 
 def test_diagnostics_and_postprocessing_core_operators():
-    grid = generate_grid(TorusGridSpec(nx=4, ny=3, edge_length=2.0))
+    grid = generate_grid(TorusGridSpec(nx=4, ny=4, edge_length=2.0))
     check = check_grid(grid)
     stats = grid_statistics(grid)
     props = triangle_properties(grid)
@@ -182,7 +189,7 @@ def test_diagnostics_and_postprocessing_core_operators():
 
 
 def test_diagnostics_reject_invalid_field_shapes_and_values():
-    grid = generate_grid(TorusGridSpec(nx=4, ny=3, edge_length=2.0))
+    grid = generate_grid(TorusGridSpec(nx=4, ny=4, edge_length=2.0))
 
     with pytest.raises(ValueError, match="edge_flux"):
         cell_divergence(grid, np.zeros(grid.dims["edge"] + 1))
@@ -205,7 +212,7 @@ def test_diagnostics_reject_invalid_field_shapes_and_values():
 
 
 def test_check_grid_reports_multiple_structural_errors():
-    grid = generate_grid(TorusGridSpec(nx=4, ny=3, edge_length=2.0))
+    grid = generate_grid(TorusGridSpec(nx=4, ny=4, edge_length=2.0))
     vertices = grid.vertices.copy()
     vertices[0, 0] = np.nan
     cells = grid.cells.copy()
@@ -249,3 +256,19 @@ def test_check_grid_reports_reversed_duplicate_edges():
 
     assert not check.ok
     assert "edges contain duplicate vertex pairs" in check.errors
+
+
+def test_check_grid_reports_inconsistent_topology_incidence():
+    grid = generate_grid("R01B00", optimize_global=False)
+    wrong_cell_edges = check_grid(
+        replace(grid, cell_edges=np.roll(grid.cell_edges, 1, axis=0))
+    )
+    wrong_edge_cells = check_grid(
+        replace(grid, edge_cells=np.roll(grid.edge_cells, 1, axis=0))
+    )
+
+    assert not wrong_cell_edges.ok
+    assert "cell_edges are inconsistent with cell vertices" in wrong_cell_edges.errors
+    assert "cell_edges and edge_cells are not reciprocal" in wrong_cell_edges.errors
+    assert not wrong_edge_cells.ok
+    assert "cell_edges and edge_cells are not reciprocal" in wrong_edge_cells.errors

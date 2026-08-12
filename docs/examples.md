@@ -44,6 +44,12 @@ NetCDF export requires installing the optional extra:
 python -m pip install "icon-grid-generator[netcdf]"
 ```
 
+Or add it to an existing uv project:
+
+```bash
+uv add "icon-grid-generator[netcdf]"
+```
+
 ```python
 from pathlib import Path
 
@@ -62,9 +68,11 @@ grid.to_netcdf(output / "icon_grid_R01B01.nc")
 
 ### Export-first reduced profile
 
-For a global grid that is too large to retain as a complete `IconGrid`, generate
-directly to NetCDF. This example uses the 46-field `reduced` profile and keeps
-resumable checkpoints on disk-backed storage:
+Use `generate_grid_to_netcdf()` whenever only a file is needed. It accepts every
+public grid spec, constructs export-only fields in chunks, and automatically
+uses checkpoints for a large global grid or a large limited-area construction
+parent. This example uses the 46-field `reduced` profile and keeps resumable
+checkpoints on disk-backed storage:
 
 ```py
 from grid_generator import generate_grid_to_netcdf
@@ -72,15 +80,19 @@ from grid_generator import generate_grid_to_netcdf
 generate_grid_to_netcdf(
     "R2B8",
     "icon_grid_R02B08.nc",
-    options={"max_cells": None, "accelerator": "numba"},
+    max_cells=None,
+    accelerator="numba",
     work_dir="icon-grid-R02B08-work",
     fields="reduced",
 )
 ```
 
-The export-first API is global-only and requires the `accelerate` and `netcdf`
-extras at high resolution. See [Performance and Scaling](design.md#performance-and-scaling)
-before selecting a finer grid.
+High-resolution global stages require the `accelerate` and `netcdf` extras,
+including when those stages construct a limited-area parent. The selected
+regional result and standalone planar core topology are materialized, while
+NetCDF-only transformations remain chunked. See
+[Performance and Scaling](design.md#performance-and-scaling) before selecting a
+finer grid.
 
 ## Raw Diagnostic Grid
 
@@ -105,7 +117,8 @@ write_svg(raw_grid, output / "global_r1b1_raw.svg")
 
 ## Planar Torus
 
-`TorusGridSpec` creates a doubly periodic planar triangular grid.
+`TorusGridSpec` creates a doubly periodic planar triangular grid. Its default
+rectangular layout wraps x and y independently and requires an even `ny`.
 
 ```python
 from pathlib import Path
@@ -165,7 +178,7 @@ output = Path("grid_examples")
 output.mkdir(exist_ok=True)
 
 stretched = generate_grid(
-    StretchedTorusGridSpec(nx=8, ny=5, edge_length=1_000.0, stretch_x=1.4)
+    StretchedTorusGridSpec(nx=8, ny=6, edge_length=1_000.0, stretch_x=1.4)
 )
 ragged = generate_grid(RaggedOrthogonalGridSpec(nx=8, ny=5, dx=1_000.0, dy=800.0))
 write_svg(stretched, output / "planar_stretched_torus.svg")
@@ -184,7 +197,12 @@ parent.
 ```python
 from pathlib import Path
 
-from grid_generator import LimitedAreaGridSpec, Region, generate_grid
+from grid_generator import (
+    LimitedAreaGridSpec,
+    Region,
+    RegionSelectionOptions,
+    generate_grid,
+)
 from grid_generator.visualization import write_svg
 
 output = Path("grid_examples")
@@ -193,7 +211,7 @@ output.mkdir(exist_ok=True)
 spec = LimitedAreaGridSpec(
     parent="R2B1",
     region=Region.lonlat_box(lon_min=-30.0, lon_max=30.0, lat_min=-20.0, lat_max=35.0),
-    boundary_depth=1,
+    selection=RegionSelectionOptions(buffer_rings=1),
 )
 grid = generate_grid(spec, spring_iterations=20)
 print(grid.name)
@@ -255,7 +273,8 @@ write_svg(cut, output / "cut_multi_region.svg")
 
 ![Multi-region cut grid](assets/examples/cut_multi_region.svg)
 
-Here `boundary_depth` adds neighbor rings around the selected cells.
+Here `RegionSelectionOptions.buffer_rings` adds neighbor rings around the
+selected cells (`boundary_depth` remains a backwards-compatible spelling).
 `smoothing_depth` does not alter the geometry; it populates the exported ICON
 `smooth_c_ctrl` field for downstream use.
 

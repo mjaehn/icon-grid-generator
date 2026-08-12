@@ -6,8 +6,10 @@ import pytest
 from grid_generator import (
     ChannelGridSpec,
     LimitedAreaGridSpec,
+    OpenBoundaryOptions,
     ParallelogramGridSpec,
     Region,
+    RegionSelectionOptions,
     TorusGridSpec,
     generate_grid,
 )
@@ -18,19 +20,21 @@ from grid_generator.transforms import (
     DiffusionOptions,
     OptimizationOptions,
     diffuse_grid,
+    optimize_global_grid,
     optimize_grid,
 )
 
 
 def test_torus_grid_has_periodic_topology_and_planar_metrics():
     edge_length = 1000.0
-    grid = generate_grid(TorusGridSpec(nx=4, ny=3, edge_length=edge_length))
+    grid = generate_grid(TorusGridSpec(nx=4, ny=4, edge_length=edge_length))
 
-    assert grid.name == "TORUS4x3"
-    assert grid.dims == {"cell": 24, "vertex": 12, "edge": 36}
+    assert grid.name == "TORUS4x4"
+    assert grid.dims == {"cell": 32, "vertex": 16, "edge": 48}
     assert grid.metadata["grid_geometry"] == 2
+    assert grid.metadata["periodic_layout"] == "rectangular"
     assert grid.metadata["domain_length"] == pytest.approx(4000.0)
-    assert grid.metadata["domain_height"] == pytest.approx(3.0 * np.sqrt(3.0) * 500.0)
+    assert grid.metadata["domain_height"] == pytest.approx(4.0 * np.sqrt(3.0) * 500.0)
     assert np.all(grid.edge_cells >= 0)
     assert np.all(grid.edge_cells[:, 0] != grid.edge_cells[:, 1])
     assert np.allclose(grid.geometry["edge_length"], edge_length)
@@ -83,12 +87,14 @@ def test_torus_coordinates_metrics_normals_and_transforms_share_periodic_geometr
 
 def _torus_minimum_image_vectors(vectors, spec):
     result = np.empty_like(vectors, dtype=np.float64)
-    y_shift = (
-        0.5
-        * spec.ny
-        * spec.edge_length
-        * getattr(spec, "stretch_x", 1.0)
-    )
+    y_shift = 0.0
+    if spec.periodic_layout == "skew":
+        y_shift = (
+            0.5
+            * spec.ny
+            * spec.edge_length
+            * getattr(spec, "stretch_x", 1.0)
+        )
     for index, vector in enumerate(vectors):
         best = None
         best_norm = np.inf
@@ -104,6 +110,90 @@ def _torus_minimum_image_vectors(vectors, spec):
                 best_norm = norm
         result[index] = best
     return result
+
+
+def _independent_minimum_image_vectors(vectors, spec):
+    result = np.asarray(vectors, dtype=np.float64).copy()
+    result[..., 0] -= np.rint(result[..., 0] / spec.domain_length) * spec.domain_length
+    result[..., 1] -= np.rint(result[..., 1] / spec.domain_height) * spec.domain_height
+    return result
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        TorusGridSpec(nx=10, ny=4, edge_length=100.0),
+        TorusGridSpec(nx=7, ny=12, edge_length=100.0),
+        StretchedTorusGridSpec(
+            nx=10,
+            ny=6,
+            edge_length=100.0,
+            stretch_x=1.3,
+            stretch_y=0.7,
+        ),
+    ],
+)
+def test_default_torus_layout_matches_independent_axis_periodicity(spec):
+    grid = generate_grid(spec)
+
+    assert spec.periodic_layout == "rectangular"
+    assert np.all((0.0 <= grid.vertices[:, 0]) & (grid.vertices[:, 0] < spec.domain_length))
+    assert np.all((0.0 <= grid.vertices[:, 1]) & (grid.vertices[:, 1] < spec.domain_height))
+
+    edge_vectors = _independent_minimum_image_vectors(
+        grid.vertices[grid.edges[:, 1]] - grid.vertices[grid.edges[:, 0]],
+        spec,
+    )
+    assert np.allclose(
+        np.linalg.norm(edge_vectors, axis=1),
+        grid.geometry["edge_length"],
+    )
+
+    adjacent = grid.edge_cells
+    dual_vectors = _independent_minimum_image_vectors(
+        grid.cell_center_xyz[adjacent[:, 1]] - grid.cell_center_xyz[adjacent[:, 0]],
+        spec,
+    )
+    assert np.allclose(
+        np.linalg.norm(dual_vectors, axis=1),
+        grid.geometry["dual_edge_length"],
+    )
+
+    base = grid.vertices[grid.cells[:, 0]]
+    first = _independent_minimum_image_vectors(
+        grid.vertices[grid.cells[:, 1]] - base,
+        spec,
+    )
+    second = _independent_minimum_image_vectors(
+        grid.vertices[grid.cells[:, 2]] - base,
+        spec,
+    )
+    area = 0.5 * np.abs(first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0])
+    assert np.allclose(area, grid.geometry["cell_area"])
+
+
+@pytest.mark.parametrize("spec_type", [TorusGridSpec, StretchedTorusGridSpec])
+def test_torus_periodic_layout_is_explicit_validated_and_part_of_identity(spec_type):
+    with pytest.raises(ValueError, match="even ny"):
+        spec_type(nx=4, ny=3, edge_length=1.0)
+    with pytest.raises(ValueError, match="'rectangular' or 'skew'"):
+        spec_type(nx=4, ny=4, edge_length=1.0, periodic_layout="unknown")
+    with pytest.raises(TypeError, match="must be a string"):
+        spec_type(nx=4, ny=4, edge_length=1.0, periodic_layout=True)
+
+    rectangular = generate_grid(spec_type(nx=4, ny=4, edge_length=1.0))
+    skew = generate_grid(
+        spec_type(nx=4, ny=4, edge_length=1.0, periodic_layout="skew")
+    )
+    odd_skew = generate_grid(
+        spec_type(nx=4, ny=3, edge_length=1.0, periodic_layout="skew")
+    )
+
+    assert rectangular.metadata["periodic_layout"] == "rectangular"
+    assert skew.metadata["periodic_layout"] == "skew"
+    assert odd_skew.metadata["periodic_layout"] == "skew"
+    assert rectangular.metadata["uuidOfHGrid"] != skew.metadata["uuidOfHGrid"]
+    assert not np.array_equal(rectangular.cells, skew.cells)
 
 
 def _geometric_dual_edge_lengths(grid):
@@ -138,14 +228,14 @@ def _geometric_dual_edge_lengths(grid):
     [
         StretchedTorusGridSpec(
             nx=6,
-            ny=5,
+            ny=6,
             edge_length=2.0,
             stretch_x=1.5,
             stretch_y=0.75,
         ),
         StretchedTorusGridSpec(
             nx=6,
-            ny=5,
+            ny=6,
             edge_length=2.0,
             stretch_x=1.5,
             stretch_y=1.0,
@@ -198,21 +288,32 @@ def test_open_planar_dual_areas_partition_primal_area(spec):
 
 
 @pytest.mark.parametrize(
-    "spec",
+    ("spec", "grid_geometry"),
     [
-        StretchedTorusGridSpec(nx=4, ny=3, edge_length=2.0, stretch_x=1.5, stretch_y=0.75),
-        ChannelGridSpec(nx=4, ny=3, edge_length=2.0),
-        ParallelogramGridSpec(nx=4, ny=3, edge_length=2.0, shear=0.25),
-        RaggedOrthogonalGridSpec(nx=4, ny=3, dx=2.0, dy=1.5),
+        (
+            StretchedTorusGridSpec(
+                nx=4,
+                ny=4,
+                edge_length=2.0,
+                stretch_x=1.5,
+                stretch_y=0.75,
+            ),
+            2,
+        ),
+        (ChannelGridSpec(nx=4, ny=3, edge_length=2.0), 3),
+        (ParallelogramGridSpec(nx=4, ny=3, edge_length=2.0, shear=0.25), 4),
+        (RaggedOrthogonalGridSpec(nx=4, ny=3, dx=2.0, dy=1.5), 4),
     ],
 )
-def test_planar_grid_variants_have_consistent_triangular_topology(spec):
+def test_planar_grid_variants_have_consistent_triangular_topology(
+    spec, grid_geometry
+):
     grid = generate_grid(spec)
 
     assert grid.dims["cell"] == spec.expected_cells
     assert grid.dims["vertex"] == spec.expected_vertices
     assert grid.dims["edge"] == spec.expected_edges
-    assert grid.metadata["grid_geometry"] == 2
+    assert grid.metadata["grid_geometry"] == grid_geometry
     assert grid.cells.shape == (spec.expected_cells, 3)
     assert grid.edges.shape == (spec.expected_edges, 2)
     assert np.all((0 <= grid.cells) & (grid.cells < grid.dims["vertex"]))
@@ -228,9 +329,26 @@ def test_planar_grid_variants_have_consistent_triangular_topology(spec):
         assert grid.metadata["periodic"] == 0
 
 
+@pytest.mark.parametrize(
+    "spec",
+    [
+        ChannelGridSpec(nx=7, ny=5, edge_length=2.5),
+        ParallelogramGridSpec(nx=7, ny=5, edge_length=2.5, shear=-0.4),
+        RaggedOrthogonalGridSpec(nx=7, ny=5, dx=2.5, dy=1.75, raggedness=0.3),
+    ],
+)
+def test_open_planar_specs_publish_physical_domain_extents(spec):
+    grid = generate_grid(spec)
+
+    assert grid.metadata["domain_length"] == pytest.approx(spec.domain_length)
+    assert grid.metadata["domain_height"] == pytest.approx(spec.domain_height)
+    assert grid.metadata["domain_length"] < 100.0
+    assert grid.metadata["domain_height"] < 100.0
+
+
 def test_stretched_torus_rejects_degenerate_periodic_dimensions():
     with pytest.raises(ValueError, match="greater than or equal to 3"):
-        StretchedTorusGridSpec(nx=2, ny=3, edge_length=1.0)
+        StretchedTorusGridSpec(nx=2, ny=4, edge_length=1.0)
     with pytest.raises(ValueError, match="greater than or equal to 3"):
         StretchedTorusGridSpec(nx=3, ny=2, edge_length=1.0)
 
@@ -247,13 +365,16 @@ def test_limited_area_grid_is_compact_boundary_ordered_and_parent_linked():
         boundary_depth=1,
     )
     grid = generate_grid(spec, options={"max_cells": None})
-    parent = generate_grid("R02B01", options={"max_cells": None})
     parent_cells = grid.refinement["parent_cell_index"] - 1
 
     assert grid.name == "LAM_R02B01"
-    assert grid.metadata["grid_geometry"] == 3
+    assert grid.metadata["grid_geometry"] == 1
+    assert grid.metadata["open_boundary"] == 1
     assert grid.metadata["parent_grid_name"] == "R02B01"
-    assert grid.metadata["boundary_depth_index"] == 1
+    assert grid.metadata["boundary_depth_index"] == 14
+    assert grid.metadata["selection_buffer_rings"] == 1
+    assert grid.metadata["construction_parent_grid_name"] == "R02B00"
+    assert grid.metadata["number_of_grid_used"] == 1
     assert grid.dims["cell"] > 0
     assert grid.dims["vertex"] == len(np.unique(grid.cells))
     assert np.all((0 <= grid.cells) & (grid.cells < grid.dims["vertex"]))
@@ -261,13 +382,20 @@ def test_limited_area_grid_is_compact_boundary_ordered_and_parent_linked():
     assert np.any(grid.edge_cells[:, 1] < 0)
     assert np.all(grid.edge_cells[:, 0] >= 0)
     assert np.all(parent_cells >= 0)
-    assert np.all(parent_cells < parent.dims["cell"])
+    assert np.array_equal(
+        np.bincount(parent_cells),
+        np.full(parent_cells.max() + 1, 4),
+    )
     assert np.all(grid.refinement["parent_edge_index"] > 0)
-    assert np.all(grid.refinement["parent_vertex_index"] > 0)
+    assert np.all(grid.refinement["parent_vertex_index"] != 0)
+    assert np.any(grid.refinement["parent_vertex_index"] < 0)
+    assert set(np.unique(grid.refinement["parent_cell_type"])) == {200, 201, 202, 203}
     assert np.all(np.diff(grid.refinement["refin_c_ctrl"]) >= 0)
     assert np.min(grid.refinement["refin_c_ctrl"]) == 1
     assert np.all(np.isfinite(grid.geometry["cell_area"]))
     assert np.all(np.isfinite(grid.geometry["edge_length"]))
+    with pytest.raises(ValueError, match="spherical global"):
+        optimize_global_grid(grid, {"method": "spring", "iterations": 1})
 
 
 def test_limited_area_default_uses_optimized_global_parent():
@@ -282,11 +410,13 @@ def test_limited_area_default_uses_optimized_global_parent():
     )
 
     grid = generate_grid(spec, spring_iterations=5)
-    parent = generate_grid("R02B01", spring_iterations=5)
-    parent_cells = grid.refinement["parent_cell_index"] - 1
+    parent = generate_grid("R02B00", spring_iterations=5)
 
     assert grid.options.optimize_global is True
-    assert np.allclose(grid.cell_center_xyz, parent.cell_center_xyz[parent_cells])
+    assert grid.metadata["construction_parent_grid_name"] == parent.name
+    assert grid.metadata["construction_parent_uuid"] == parent.metadata["uuidOfHGrid"]
+    assert grid.metadata["uuidOfParHGrid"] != parent.metadata["uuidOfHGrid"]
+    assert grid.dims["cell"] % 4 == 0
 
 
 def test_limited_area_can_use_raw_or_explicitly_optimized_global_parent():
@@ -301,18 +431,202 @@ def test_limited_area_can_use_raw_or_explicitly_optimized_global_parent():
     )
 
     raw_grid = generate_grid(spec, optimize_global=False)
-    raw_parent = generate_grid("R02B01", optimize_global=False)
     optimized_grid = generate_grid(spec, optimize_global=True, spring_iterations=5)
 
-    raw_parent_cells = raw_grid.refinement["parent_cell_index"] - 1
     assert raw_grid.options.optimize_global is False
-    assert np.allclose(raw_grid.cell_center_xyz, raw_parent.cell_center_xyz[raw_parent_cells])
+    assert raw_grid.metadata["construction_parent_grid_name"] == "R02B00"
     assert optimized_grid.options.optimize_global is True
-    assert optimized_grid.dims["cell"] > 0
+    assert optimized_grid.dims == raw_grid.dims
+    assert optimized_grid.metadata["uuidOfHGrid"] != raw_grid.metadata["uuidOfHGrid"]
+
+
+def test_limited_area_cut_final_is_an_explicit_direct_extraction():
+    grid = generate_grid(
+        LimitedAreaGridSpec(
+            parent="R02B01",
+            region=Region.circle(lon=0.0, lat=0.0, radius_degrees=45.0),
+            construction="cut_final",
+            selection=RegionSelectionOptions(cleanup="none"),
+            local_optimization_iterations=0,
+        ),
+        optimize_global=False,
+    )
+
+    assert grid.metadata["construction_parent_grid_name"] == "R02B01"
+    assert np.all(grid.refinement["parent_cell_index"] > 0)
+    assert np.all(grid.refinement["parent_cell_type"] == 0)
+    assert np.all(grid.refinement["parent_vertex_index"] > 0)
+
+
+def test_overlap_selection_covers_center_selection_and_rotated_boxes():
+    parent = generate_grid("R02B01", optimize_global=False)
+    region = Region.rotated_lonlat_box(
+        pole_lon=-170.0,
+        pole_lat=43.0,
+        center_lon=-1.01,
+        center_lat=-0.53,
+        half_width_lon=20.0,
+        half_width_lat=15.0,
+    )
+    center = cut_grid(
+        parent,
+        CutGridSpec(
+            regions=region,
+            selection=RegionSelectionOptions(inclusion="center", cleanup="none"),
+        ),
+    )
+    overlap = cut_grid(
+        parent,
+        CutGridSpec(
+            regions=region,
+            selection=RegionSelectionOptions(inclusion="overlap", cleanup="none"),
+        ),
+    )
+
+    assert set(center.refinement["parent_cell_index"]) <= set(
+        overlap.refinement["parent_cell_index"]
+    )
+    assert overlap.dims["cell"] > center.dims["cell"]
+
+
+def test_circumradius_selection_is_the_default():
+    parent = generate_grid("R02B02", optimize_global=False)
+    region = Region.circle(lon=0.0, lat=0.0, radius_degrees=30.0)
+    center = cut_grid(
+        parent,
+        CutGridSpec(
+            regions=region,
+            selection=RegionSelectionOptions(inclusion="center", cleanup="none"),
+        ),
+    )
+    compatible = cut_grid(
+        parent,
+        CutGridSpec(
+            regions=region,
+            selection=RegionSelectionOptions(
+                inclusion="circumradius",
+                cleanup="none",
+            ),
+        ),
+    )
+
+    assert set(center.refinement["parent_cell_index"]) <= set(
+        compatible.refinement["parent_cell_index"]
+    )
+    assert compatible.dims["cell"] > center.dims["cell"]
+    default = cut_grid(
+        parent,
+        CutGridSpec(
+            regions=region,
+            selection=RegionSelectionOptions(cleanup="none"),
+        ),
+    )
+    assert np.array_equal(
+        default.refinement["parent_cell_index"],
+        compatible.refinement["parent_cell_index"],
+    )
+
+    polygon = Region.polygon(((-10.0, -10.0), (10.0, -10.0), (0.0, 10.0)))
+    polygon_grid = cut_grid(
+        parent,
+        CutGridSpec(
+            regions=polygon,
+            selection=RegionSelectionOptions(cleanup="none"),
+        ),
+    )
+    assert polygon_grid.dims["cell"] > 0
+
+    dateline = cut_grid(
+        parent,
+        CutGridSpec(
+            regions=Region.lonlat_box(
+                lon_min=170.0,
+                lon_max=-170.0,
+                lat_min=-90.0,
+                lat_max=90.0,
+            ),
+            selection=RegionSelectionOptions(cleanup="none"),
+        ),
+    )
+    source_lon = parent.lon[dateline.refinement["parent_cell_index"] - 1]
+    assert np.all(np.abs(source_lon) > 100.0)
+
+
+def test_circumradius_selection_is_invariant_to_cartesian_display_radius():
+    region = Region.circle(lon=0.0, lat=0.0, radius_degrees=12.0)
+    selection = RegionSelectionOptions(inclusion="circumradius", cleanup="none")
+    parents = [
+        generate_grid(
+            "R02B02",
+            radius=radius,
+            optimize_global=False,
+        )
+        for radius in (0.5, 2.0)
+    ]
+    cuts = [
+        cut_grid(parent, CutGridSpec(regions=region, selection=selection))
+        for parent in parents
+    ]
+    limited_spec = LimitedAreaGridSpec(
+        parent="R02B02",
+        region=region,
+        construction="cut_final",
+        selection=selection,
+        local_optimization_iterations=0,
+    )
+    limited = [
+        generate_grid(
+            limited_spec,
+            radius=radius,
+            optimize_global=False,
+        )
+        for radius in (0.5, 2.0)
+    ]
+
+    for left, right in (cuts, limited):
+        assert left.dims == right.dims
+        assert left.metadata["uuidOfHGrid"] == right.metadata["uuidOfHGrid"]
+        assert np.array_equal(left.cells, right.cells)
+        assert np.array_equal(left.edges, right.edges)
+        assert np.array_equal(
+            left.refinement["parent_cell_index"],
+            right.refinement["parent_cell_index"],
+        )
+
+
+def test_clipped_and_mirrored_boundary_metric_closures_are_explicit():
+    parent = generate_grid("R02B01", optimize_global=False)
+    region = Region.circle(lon=0.0, lat=0.0, radius_degrees=45.0)
+    clipped = cut_grid(
+        parent,
+        CutGridSpec(
+            regions=region,
+            boundary=OpenBoundaryOptions(metric_closure="clipped"),
+        ),
+    )
+    mirrored = cut_grid(
+        parent,
+        CutGridSpec(
+            regions=region,
+            boundary=OpenBoundaryOptions(metric_closure="mirrored"),
+        ),
+    )
+    boundary = clipped.edge_cells[:, 1] < 0
+
+    assert np.array_equal(clipped.edges, mirrored.edges)
+    assert clipped.metadata["uuidOfHGrid"] != mirrored.metadata["uuidOfHGrid"]
+    assert np.all(clipped.geometry["edge_cell_distance"][boundary, 1] == 0.0)
+    assert np.allclose(
+        mirrored.geometry["dual_edge_length"][boundary],
+        2.0 * clipped.geometry["dual_edge_length"][boundary],
+    )
+    assert np.allclose(
+        mirrored.geometry["dual_edge_length"][~boundary],
+        clipped.geometry["dual_edge_length"][~boundary],
+    )
 
 
 def test_limited_area_normals_follow_local_cell_order_and_parent_provenance():
-    parent = generate_grid("R01B02", optimize_global=False)
     grid = generate_grid(
         LimitedAreaGridSpec(
             parent="R01B02",
@@ -326,23 +640,14 @@ def test_limited_area_normals_follow_local_cell_order_and_parent_provenance():
         ),
         optimize_global=False,
     )
-    source_edges = grid.refinement["parent_edge_index"] - 1
-    first_source_cells = (
-        grid.refinement["parent_cell_index"][grid.edge_cells[:, 0]] - 1
-    )
-    expected_sign = np.where(
-        first_source_cells == parent.edge_cells[source_edges, 0],
-        1.0,
-        -1.0,
-    )
-    normal_alignment = np.sum(
-        grid.geometry["edge_primal_normal_cartesian"]
-        * parent.geometry["edge_primal_normal_cartesian"][source_edges],
-        axis=1,
-    )
-
-    assert np.allclose(normal_alignment, expected_sign)
-    assert grid.metadata["uuidOfParHGrid"] == parent.metadata["uuidOfHGrid"]
+    primal = grid.geometry["edge_primal_normal_cartesian"]
+    dual = grid.geometry["edge_dual_normal_cartesian"]
+    assert np.allclose(np.linalg.norm(primal, axis=1), 1.0)
+    assert np.allclose(np.linalg.norm(dual, axis=1), 1.0)
+    assert np.allclose(np.sum(primal * dual, axis=1), 0.0, atol=1.0e-12)
+    parent_uuid = generate_grid("R01B01", optimize_global=False).metadata["uuidOfHGrid"]
+    assert grid.metadata["construction_parent_uuid"] == parent_uuid
+    assert grid.metadata["uuidOfParHGrid"] != parent_uuid
 
 
 @pytest.mark.parametrize(
@@ -395,7 +700,8 @@ def test_cut_grid_supports_region_predicates_keep_remove_and_metadata():
     assert remove.dims["cell"] > 0
     assert remove.dims["cell"] < parent.dims["cell"]
     assert cut.metadata["source_grid_name"] == parent.name
-    assert cut.metadata["boundary_depth_index"] == 1
+    assert cut.metadata["boundary_depth_index"] == 14
+    assert cut.metadata["selection_buffer_rings"] == 1
     assert cut.metadata["smoothing_depth"] == 2
     assert np.any(cut.edge_cells[:, 1] < 0)
     assert np.all(cut.refinement["parent_cell_index"] > 0)
@@ -438,7 +744,8 @@ def test_cut_grid_accepts_region_directly_for_common_case():
     )
 
     assert cut.name == "CUT_DIRECT"
-    assert cut.metadata["boundary_depth_index"] == 1
+    assert cut.metadata["boundary_depth_index"] == 14
+    assert cut.metadata["selection_buffer_rings"] == 1
     assert cut.metadata["smoothing_depth"] == 2
     assert cut.dims["cell"] > 0
     assert cut.dims["cell"] < parent.dims["cell"]

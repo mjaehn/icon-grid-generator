@@ -18,7 +18,12 @@ import uuid
 
 import numpy as np
 
-from ._io import IconNetcdfWriter
+from ._grid_semantics import (
+    PLANAR_CHANNEL_GEOMETRY,
+    PLANAR_GEOMETRY,
+    PLANAR_TORUS_GEOMETRY,
+    SPHERE_GEOMETRY,
+)
 from ._limited_area import LimitedAreaExtractor
 from ._optimization import (
     _GlobalGridOptions,
@@ -145,6 +150,7 @@ class TorusGridSpec:
     ny: int
     edge_length: float
     name: str = ""
+    periodic_layout: str = "rectangular"
 
     periodic: bool = field(default=True, init=False, repr=False)
 
@@ -153,9 +159,11 @@ class TorusGridSpec:
             raise ValueError("torus nx must be an integer greater than or equal to 3")
         if not isinstance(self.ny, int) or isinstance(self.ny, bool) or self.ny < 3:
             raise ValueError("torus ny must be an integer greater than or equal to 3")
+        periodic_layout = _validate_periodic_layout(self.periodic_layout, self.ny)
         edge_length = _finite_float_option("edge_length", self.edge_length)
         if edge_length <= 0.0:
             raise ValueError("edge_length must be positive")
+        object.__setattr__(self, "periodic_layout", periodic_layout)
         if not self.name:
             object.__setattr__(self, "name", f"TORUS{self.nx}x{self.ny}")
 
@@ -190,6 +198,7 @@ class StretchedTorusGridSpec:
     stretch_x: float = 1.0
     stretch_y: float = 1.0
     name: str = ""
+    periodic_layout: str = "rectangular"
 
     periodic: bool = field(default=True, init=False, repr=False)
 
@@ -198,6 +207,7 @@ class StretchedTorusGridSpec:
         edge_length = _finite_float_option("edge_length", self.edge_length)
         stretch_x = _finite_float_option("stretch_x", self.stretch_x)
         stretch_y = _finite_float_option("stretch_y", self.stretch_y)
+        periodic_layout = _validate_periodic_layout(self.periodic_layout, self.ny)
         if edge_length <= 0.0:
             raise ValueError("edge_length must be positive")
         if stretch_x <= 0.0 or stretch_y <= 0.0:
@@ -205,6 +215,7 @@ class StretchedTorusGridSpec:
         object.__setattr__(self, "edge_length", edge_length)
         object.__setattr__(self, "stretch_x", stretch_x)
         object.__setattr__(self, "stretch_y", stretch_y)
+        object.__setattr__(self, "periodic_layout", periodic_layout)
         if not self.name:
             object.__setattr__(self, "name", f"STRETCHED_TORUS{self.nx}x{self.ny}")
 
@@ -265,6 +276,16 @@ class ChannelGridSpec:
     def expected_vertices(self) -> int:
         return self.nx * (self.ny + 1)
 
+    @property
+    def domain_length(self) -> float:
+        """Periodic x extent in planar coordinate units."""
+        return self.nx * self.edge_length
+
+    @property
+    def domain_height(self) -> float:
+        """Open y extent in planar coordinate units."""
+        return self.ny * np.sqrt(3.0) * 0.5 * self.edge_length
+
 
 @dataclass(frozen=True)
 class ParallelogramGridSpec:
@@ -300,6 +321,16 @@ class ParallelogramGridSpec:
     @property
     def expected_vertices(self) -> int:
         return (self.nx + 1) * (self.ny + 1)
+
+    @property
+    def domain_length(self) -> float:
+        """Nominal unsheared x extent in planar coordinate units."""
+        return self.nx * self.edge_length
+
+    @property
+    def domain_height(self) -> float:
+        """Nominal y extent in planar coordinate units."""
+        return self.ny * np.sqrt(3.0) * 0.5 * self.edge_length
 
 
 @dataclass(frozen=True)
@@ -342,19 +373,96 @@ class RaggedOrthogonalGridSpec:
     def expected_vertices(self) -> int:
         return (self.nx + 1) * (self.ny + 1)
 
+    @property
+    def domain_length(self) -> float:
+        """Unperturbed x extent in planar coordinate units."""
+        return self.nx * self.dx
+
+    @property
+    def domain_height(self) -> float:
+        """Unperturbed y extent in planar coordinate units."""
+        return self.ny * self.dy
+
+
+@dataclass(frozen=True)
+class RegionSelectionOptions:
+    """Policies used to select cells for an open regional grid.
+
+    The default ``inclusion="circumradius"`` selects cells whose spherical
+    circumdisks intersect supported circle and longitude/latitude box regions.
+    ``"overlap"`` retains cells whose center or any vertex is in the region,
+    while ``"center"`` provides the narrower historical behavior.
+    ``cleanup="remove_ears"``
+    removes one-cell protrusions while preserving every connected component;
+    use ``"none"`` when the exact predicate result is required.
+    """
+
+    inclusion: str = "circumradius"
+    cleanup: str = "remove_ears"
+    buffer_rings: int = 0
+
+    def __post_init__(self) -> None:
+        if self.inclusion not in {"overlap", "center", "circumradius"}:
+            raise ValueError(
+                "selection inclusion must be 'overlap', 'center', or 'circumradius'"
+            )
+        if self.cleanup not in {"remove_ears", "none"}:
+            raise ValueError("selection cleanup must be 'remove_ears' or 'none'")
+        if not isinstance(self.buffer_rings, int) or isinstance(
+            self.buffer_rings, bool
+        ):
+            raise TypeError("selection buffer_rings must be a non-negative integer")
+        if self.buffer_rings < 0:
+            raise ValueError("selection buffer_rings must be non-negative")
+
+
+@dataclass(frozen=True)
+class OpenBoundaryOptions:
+    """Metric and indexing policies for non-periodic triangular grids.
+
+    A clipped dual terminates at the primal boundary edge and is the default
+    finite-volume interpretation.  ``metric_closure="mirrored"`` extends the
+    dual by reflecting the interior half across the boundary.  ICON ordering
+    groups the active boundary refinement levels before the unordered interior.
+    """
+
+    metric_closure: str = "clipped"
+    indexing_depth: int = 14
+    ordering: str = "icon"
+
+    def __post_init__(self) -> None:
+        if self.metric_closure not in {"clipped", "mirrored"}:
+            raise ValueError("metric_closure must be 'clipped' or 'mirrored'")
+        if not isinstance(self.indexing_depth, int) or isinstance(
+            self.indexing_depth, bool
+        ):
+            raise TypeError("indexing_depth must be a positive integer")
+        if self.indexing_depth <= 0:
+            raise ValueError("indexing_depth must be positive")
+        if self.ordering not in {"icon", "source"}:
+            raise ValueError("boundary ordering must be 'icon' or 'source'")
+
 
 @dataclass(frozen=True)
 class LimitedAreaGridSpec:
     """Limited-area grid extracted from a generated global parent grid.
 
-    The region selects parent cell centers, and ``boundary_depth`` adds that
-    many cell-neighbor rings after selection. The complete parent is generated
-    with the same :class:`IconGridOptions` before extraction.
+    By default the region is cut from the preceding bisection level and then
+    refined locally once.  This gives the final grid real immediate-parent
+    provenance and avoids constructing the full final-resolution globe.
+    ``construction="cut_final"`` retains the direct final-grid extraction.
+
+    ``boundary_depth`` is the backwards-compatible spelling of selection
+    buffer rings.  New code should use ``selection.buffer_rings``.
     """
 
     parent: str | GlobalGridSpec
     region: Any
     boundary_depth: int = 0
+    construction: str = "refine_last"
+    selection: RegionSelectionOptions = field(default_factory=RegionSelectionOptions)
+    boundary: OpenBoundaryOptions = field(default_factory=OpenBoundaryOptions)
+    local_optimization_iterations: int = 2000
     name: str = ""
 
     def __post_init__(self) -> None:
@@ -374,6 +482,22 @@ class LimitedAreaGridSpec:
             raise TypeError("boundary_depth must be a non-negative integer")
         if self.boundary_depth < 0:
             raise ValueError("boundary_depth must be non-negative")
+        if self.construction not in {"refine_last", "cut_final"}:
+            raise ValueError("construction must be 'refine_last' or 'cut_final'")
+        if not isinstance(self.selection, RegionSelectionOptions):
+            raise TypeError("selection must be a RegionSelectionOptions instance")
+        if not isinstance(self.boundary, OpenBoundaryOptions):
+            raise TypeError("boundary must be an OpenBoundaryOptions instance")
+        if self.boundary_depth and self.selection.buffer_rings:
+            raise ValueError(
+                "use either boundary_depth or selection.buffer_rings, not both"
+            )
+        if not isinstance(self.local_optimization_iterations, int) or isinstance(
+            self.local_optimization_iterations, bool
+        ):
+            raise TypeError("local_optimization_iterations must be non-negative")
+        if self.local_optimization_iterations < 0:
+            raise ValueError("local_optimization_iterations must be non-negative")
         object.__setattr__(self, "parent", parent)
         object.__setattr__(self, "region", region)
         object.__setattr__(self, "parent_grid_name", parent.name)
@@ -472,6 +596,41 @@ class _OrientedRectangleRegion:
 
 
 @dataclass(frozen=True)
+class _RotatedLonLatBoxRegion:
+    """A longitude/latitude box expressed in a rotated-pole coordinate system."""
+
+    pole_lon: float
+    pole_lat: float
+    center_lon: float
+    center_lat: float
+    half_width_lon: float
+    half_width_lat: float
+
+    def __post_init__(self) -> None:
+        for name in (
+            "pole_lon",
+            "pole_lat",
+            "center_lon",
+            "center_lat",
+            "half_width_lon",
+            "half_width_lat",
+        ):
+            object.__setattr__(
+                self, name, _finite_float_option(name, getattr(self, name))
+            )
+        if not -180.0 <= self.pole_lon <= 180.0:
+            raise ValueError("pole_lon must be within [-180, 180]")
+        if not -90.0 <= self.pole_lat <= 90.0:
+            raise ValueError("pole_lat must be within [-90, 90]")
+        if not -180.0 <= self.center_lon <= 180.0:
+            raise ValueError("center_lon must be within [-180, 180]")
+        if not -90.0 <= self.center_lat <= 90.0:
+            raise ValueError("center_lat must be within [-90, 90]")
+        if self.half_width_lon <= 0.0 or self.half_width_lat <= 0.0:
+            raise ValueError("rotated box half-widths must be positive")
+
+
+@dataclass(frozen=True)
 class _PolygonRegion:
     """Select cells inside a lon/lat polygon."""
 
@@ -531,12 +690,36 @@ class Region:
         )
 
     @staticmethod
+    def rotated_lonlat_box(
+        *,
+        pole_lon: float,
+        pole_lat: float,
+        center_lon: float,
+        center_lat: float,
+        half_width_lon: float,
+        half_width_lat: float,
+    ) -> _RotatedLonLatBoxRegion:
+        """Return a box defined in rotated-pole longitude/latitude."""
+        return _RotatedLonLatBoxRegion(
+            pole_lon=pole_lon,
+            pole_lat=pole_lat,
+            center_lon=center_lon,
+            center_lat=center_lat,
+            half_width_lon=half_width_lon,
+            half_width_lat=half_width_lat,
+        )
+
+    @staticmethod
     def polygon(points: tuple[tuple[float, float], ...]) -> _PolygonRegion:
         return _PolygonRegion(points=points)
 
 
 _RegionSpec = (
-    _LonLatBoxRegion | _CircleRegion | _OrientedRectangleRegion | _PolygonRegion
+    _LonLatBoxRegion
+    | _CircleRegion
+    | _OrientedRectangleRegion
+    | _RotatedLonLatBoxRegion
+    | _PolygonRegion
 )
 
 
@@ -545,6 +728,7 @@ def _normalize_region(region: Any) -> _RegionSpec:
         _LonLatBoxRegion,
         _CircleRegion,
         _OrientedRectangleRegion,
+        _RotatedLonLatBoxRegion,
         _PolygonRegion,
     )
     if not isinstance(region, supported_region_types):
@@ -555,7 +739,13 @@ def _normalize_region(region: Any) -> _RegionSpec:
 def _normalize_regions(regions: Any) -> tuple[_RegionSpec, ...]:
     if isinstance(
         regions,
-        (_LonLatBoxRegion, _CircleRegion, _OrientedRectangleRegion, _PolygonRegion),
+        (
+            _LonLatBoxRegion,
+            _CircleRegion,
+            _OrientedRectangleRegion,
+            _RotatedLonLatBoxRegion,
+            _PolygonRegion,
+        ),
     ):
         normalized = (regions,)
     else:
@@ -584,6 +774,8 @@ class CutGridSpec:
     mode: str = "keep"
     boundary_depth: int = 0
     smoothing_depth: int = 0
+    selection: RegionSelectionOptions = field(default_factory=RegionSelectionOptions)
+    boundary: OpenBoundaryOptions = field(default_factory=OpenBoundaryOptions)
     name: str = ""
 
     def __post_init__(self) -> None:
@@ -598,6 +790,14 @@ class CutGridSpec:
                 raise TypeError(f"{name} must be a non-negative integer")
             if value < 0:
                 raise ValueError(f"{name} must be non-negative")
+        if not isinstance(self.selection, RegionSelectionOptions):
+            raise TypeError("selection must be a RegionSelectionOptions instance")
+        if not isinstance(self.boundary, OpenBoundaryOptions):
+            raise TypeError("boundary must be an OpenBoundaryOptions instance")
+        if self.boundary_depth and self.selection.buffer_rings:
+            raise ValueError(
+                "use either boundary_depth or selection.buffer_rings, not both"
+            )
         object.__setattr__(self, "regions", regions)
         if not self.name:
             object.__setattr__(self, "name", "CUT_GRID")
@@ -762,8 +962,10 @@ class IconGrid:
         sphere_radius: float | None = None,
         fields: str | Iterable[str] = "full",
     ) -> Any:
-        """Write selected ICON-style NetCDF fields, defaulting to the full schema."""
-        return IconNetcdfWriter().write(
+        """Write this in-memory grid using the selected ICON NetCDF fields."""
+        from ._netcdf import write_icon_grid
+
+        return write_icon_grid(
             self,
             path,
             sphere_radius=sphere_radius,
@@ -802,9 +1004,6 @@ def generate_grid(
     should be shared across multiple calls. Global spherical grids are optimized
     by default; pass ``optimize_global=False`` only for raw topology diagnostics.
     """
-    grid_spec = parse_grid_spec(spec) if isinstance(spec, str) else spec
-    if not isinstance(grid_spec, _SUPPORTED_GRID_SPEC_TYPES):
-        raise TypeError("spec must be an ICON R<n>B<k> string or a supported grid spec")
     option_overrides = _option_overrides_from_kwargs(
         max_cells=max_cells,
         accelerator=accelerator,
@@ -822,41 +1021,16 @@ def generate_grid(
         subcentre=subcentre,
         number_of_grid_used=number_of_grid_used,
     )
-    resolved_options = _resolve_options(options, option_overrides)
-    explicit_optimize_global = _optimize_global_was_explicit(options, option_overrides)
-    if (
-        isinstance(grid_spec, (TorusGridSpec, *_PLANAR_GRID_SPEC_TYPES))
-        and resolved_options.global_optimization.method == "spring"
-        and not explicit_optimize_global
-    ):
-        resolved_options = IconGridOptions(
-            max_cells=resolved_options.max_cells,
-            accelerator=resolved_options.accelerator,
-            radius=resolved_options.radius,
-            sphere_radius=resolved_options.sphere_radius,
-            optimize_global=False,
-            spring_beta=resolved_options.spring_beta,
-            spring_iterations=resolved_options.spring_iterations,
-            fixed_boundary=resolved_options.fixed_boundary,
-            north_pole_lon=resolved_options.north_pole_lon,
-            north_pole_lat=resolved_options.north_pole_lat,
-            rotation_angle_degrees=resolved_options.rotation_angle_degrees,
-            indexing=resolved_options.indexing,
-            centre=resolved_options.centre,
-            subcentre=resolved_options.subcentre,
-            number_of_grid_used=resolved_options.number_of_grid_used,
-        )
-    _validate_options(grid_spec, resolved_options)
-
-    if isinstance(grid_spec, (TorusGridSpec, *_PLANAR_GRID_SPEC_TYPES)):
-        return _generate_planar_grid(grid_spec, resolved_options)
-    if isinstance(grid_spec, LimitedAreaGridSpec):
-        return _generate_limited_area_grid(grid_spec, resolved_options)
-    return _generate_grid(grid_spec, resolved_options, _GlobalGenerationContext())
+    grid_spec, resolved_options = _prepare_grid_generation(
+        spec,
+        options,
+        option_overrides,
+    )
+    return _generate_resolved_grid(grid_spec, resolved_options)
 
 
 def generate_grid_to_netcdf(
-    spec: str | GlobalGridSpec,
+    spec: str | GlobalGridSpec | TorusGridSpec | LimitedAreaGridSpec | Any,
     path: str | Path,
     options: IconGridOptions | Mapping[str, Any] | None = None,
     *,
@@ -864,29 +1038,34 @@ def generate_grid_to_netcdf(
     work_dir: str | Path | None = None,
     resume: bool = True,
     fields: str | Iterable[str] = "full",
+    **grid_options: Any,
 ) -> Path:
-    """Generate and stream a global ICON grid directly to NetCDF.
+    """Generate any supported grid directly to an ICON-style NetCDF file.
 
-    Unlike :func:`generate_grid`, this export-first path does not retain all
-    derived geometry, connectivity, and serialization fields simultaneously.
-    It is intended for global grids that exceed the practical memory limit of
-    the in-memory :class:`IconGrid` representation. ``fields`` accepts the
-    profiles ``"full"``, ``"reduced"``, ``"icon"``, and ``"icon4py"`` or an
-    explicit iterable of established field names.
+    This is the file-oriented counterpart of :func:`generate_grid`. Every grid
+    family uses the same validated, chunked publication pipeline. Large global
+    grids and the global construction parents of limited-area grids additionally
+    use compact staged generation and resumable disk checkpoints.
+
+    ``fields`` accepts the profiles ``"full"``, ``"reduced"``, ``"icon"``, and
+    ``"icon4py"`` or an exact iterable of established field names. Grid options
+    may be supplied through ``options`` or as direct keyword overrides, with
+    direct overrides taking precedence. ``chunk_size`` bounds file-oriented
+    selection and serialization work. ``work_dir`` and ``resume`` control any
+    multilevel checkpoint stages needed by the requested grid family.
     """
-    grid_spec = parse_grid_spec(spec) if isinstance(spec, str) else spec
-    if not isinstance(grid_spec, GlobalGridSpec):
-        raise TypeError(
-            "streamed NetCDF generation currently supports global grids only"
-        )
-    resolved_options = _resolve_options(options, {})
-    _validate_options(grid_spec, resolved_options)
     from ._netcdf import resolve_icon_netcdf_fields
-    from ._streaming import generate_global_grid_to_netcdf
 
     selected_fields = resolve_icon_netcdf_fields(fields)
+    grid_spec, resolved_options = _prepare_grid_generation(
+        spec,
+        options,
+        grid_options,
+    )
 
-    return generate_global_grid_to_netcdf(
+    from ._pipeline import generate_grid_to_netcdf as generate_to_file
+
+    return generate_to_file(
         grid_spec,
         resolved_options,
         path,
@@ -894,6 +1073,77 @@ def generate_grid_to_netcdf(
         work_dir=work_dir,
         resume=resume,
         selected_fields=selected_fields,
+    )
+
+
+def _prepare_grid_generation(
+    spec: str | GlobalGridSpec | TorusGridSpec | LimitedAreaGridSpec | Any,
+    options: IconGridOptions | Mapping[str, Any] | None,
+    option_overrides: Mapping[str, Any],
+) -> tuple[Any, IconGridOptions]:
+    """Normalize and validate one request for either public generation path."""
+    grid_spec = parse_grid_spec(spec) if isinstance(spec, str) else spec
+    if not isinstance(grid_spec, _SUPPORTED_GRID_SPEC_TYPES):
+        raise TypeError("spec must be an ICON R<n>B<k> string or a supported grid spec")
+
+    resolved_options = _resolve_options(options, option_overrides)
+    explicit_optimize_global = _optimize_global_was_explicit(options, option_overrides)
+    if (
+        isinstance(grid_spec, (TorusGridSpec, *_PLANAR_GRID_SPEC_TYPES))
+        and resolved_options.global_optimization.method == "spring"
+        and not explicit_optimize_global
+    ):
+        resolved_options = replace(resolved_options, optimize_global=False)
+    _validate_options(grid_spec, resolved_options)
+    return grid_spec, resolved_options
+
+
+def _generate_resolved_grid(spec: Any, options: IconGridOptions) -> IconGrid:
+    """Dispatch a normalized request without repeating public validation."""
+    if isinstance(spec, (TorusGridSpec, *_PLANAR_GRID_SPEC_TYPES)):
+        return _generate_planar_grid(spec, options)
+    if isinstance(spec, LimitedAreaGridSpec):
+        return _generate_limited_area_grid(spec, options)
+    return _generate_grid(spec, options, _GlobalGenerationContext())
+
+
+def _assemble_icon_grid(
+    spec: Any,
+    options: IconGridOptions,
+    geometry: Any,
+    topology: Any,
+    geometry_fields: dict[str, np.ndarray],
+    refinement_fields: dict[str, np.ndarray],
+    metadata: dict[str, Any],
+    *,
+    geometry_spec: Any | None = None,
+) -> IconGrid:
+    """Assemble the shared public grid model from pipeline stage results."""
+    return IconGrid(
+        spec=spec,
+        options=options,
+        vertices=geometry.vertices,
+        cells=geometry.cells,
+        lon=geometry.lon,
+        lat=geometry.lat,
+        vertex_lon=geometry.vertex_lon,
+        vertex_lat=geometry.vertex_lat,
+        cell_center_xyz=geometry.cell_center_xyz,
+        cell_vertex_lon=geometry.cell_vertex_lon,
+        cell_vertex_lat=geometry.cell_vertex_lat,
+        edges=topology.edges,
+        cell_edges=topology.cell_edges,
+        edge_cells=topology.edge_cells,
+        edge_center_xyz=topology.edge_center_xyz,
+        edge_lon=topology.edge_lon,
+        edge_lat=topology.edge_lat,
+        icon_connectivity=topology.icon_connectivity,
+        connectivity=topology.connectivity,
+        neighbor_tables=topology.neighbor_tables,
+        geometry=geometry_fields,
+        refinement=refinement_fields,
+        metadata=metadata,
+        geometry_spec=geometry_spec,
     )
 
 
@@ -917,6 +1167,20 @@ def _validate_planar_counts(name: str, nx: Any, ny: Any, *, minimum: int = 1) ->
         raise ValueError(
             f"{name} ny must be an integer greater than or equal to {minimum}"
         )
+
+
+def _validate_periodic_layout(value: Any, ny: int) -> str:
+    if not isinstance(value, str):
+        raise TypeError("periodic_layout must be a string")
+    if value not in {"rectangular", "skew"}:
+        raise ValueError("periodic_layout must be 'rectangular' or 'skew'")
+    if value == "rectangular" and ny % 2 != 0:
+        raise ValueError(
+            "rectangular periodic_layout requires an even ny so the row offset "
+            "is a whole number of columns; use periodic_layout='skew' to retain "
+            "the coupled lattice for odd ny"
+        )
+    return value
 
 
 def parse_grid_spec(
@@ -1004,70 +1268,58 @@ def _generate_planar_grid(spec: Any, options: IconGridOptions) -> IconGrid:
     metrics = PlanarTriangularMetricsBuilder().build(spec, geometry, topology)
     refinement = PlanarRefinementBuilder().build(geometry, topology)
     metadata = _metadata(spec, options, metrics.fields)
-    return IconGrid(
-        spec=spec,
-        options=options,
-        vertices=geometry.vertices,
-        cells=geometry.cells,
-        lon=geometry.lon,
-        lat=geometry.lat,
-        vertex_lon=geometry.vertex_lon,
-        vertex_lat=geometry.vertex_lat,
-        cell_center_xyz=geometry.cell_center_xyz,
-        cell_vertex_lon=geometry.cell_vertex_lon,
-        cell_vertex_lat=geometry.cell_vertex_lat,
-        edges=topology.edges,
-        cell_edges=topology.cell_edges,
-        edge_cells=topology.edge_cells,
-        edge_center_xyz=topology.edge_center_xyz,
-        edge_lon=topology.edge_lon,
-        edge_lat=topology.edge_lat,
-        icon_connectivity=topology.icon_connectivity,
-        connectivity=topology.connectivity,
-        neighbor_tables=topology.neighbor_tables,
-        geometry=metrics.fields,
-        refinement=refinement.fields,
-        metadata=metadata,
+    return _assemble_icon_grid(
+        spec,
+        options,
+        geometry,
+        topology,
+        metrics.fields,
+        refinement.fields,
+        metadata,
     )
 
 
 def _generate_limited_area_grid(
     spec: LimitedAreaGridSpec, options: IconGridOptions
 ) -> IconGrid:
-    geometry, topology, metrics, refinement, parent = LimitedAreaExtractor().build(
+    (
+        geometry,
+        topology,
+        metrics,
+        refinement,
+        parent,
+        immediate_parent_uuid,
+    ) = LimitedAreaExtractor().build(spec, options)
+    return _assemble_limited_area_grid(
         spec,
         options,
+        (geometry, topology, metrics, refinement, parent, immediate_parent_uuid),
     )
+
+
+def _assemble_limited_area_grid(
+    spec: LimitedAreaGridSpec,
+    options: IconGridOptions,
+    result: tuple[Any, Any, Any, Any, Any, str],
+) -> IconGrid:
+    """Assemble shared regional output from either parent representation."""
+    geometry, topology, metrics, refinement, parent, immediate_parent_uuid = result
     metadata = _metadata(
         spec,
         options,
         metrics.fields,
-        parent_uuid=parent.metadata["uuidOfHGrid"],
+        parent_uuid=immediate_parent_uuid,
     )
-    return IconGrid(
-        spec=spec,
-        options=options,
-        vertices=geometry.vertices,
-        cells=geometry.cells,
-        lon=geometry.lon,
-        lat=geometry.lat,
-        vertex_lon=geometry.vertex_lon,
-        vertex_lat=geometry.vertex_lat,
-        cell_center_xyz=geometry.cell_center_xyz,
-        cell_vertex_lon=geometry.cell_vertex_lon,
-        cell_vertex_lat=geometry.cell_vertex_lat,
-        edges=topology.edges,
-        cell_edges=topology.cell_edges,
-        edge_cells=topology.edge_cells,
-        edge_center_xyz=topology.edge_center_xyz,
-        edge_lon=topology.edge_lon,
-        edge_lat=topology.edge_lat,
-        icon_connectivity=topology.icon_connectivity,
-        connectivity=topology.connectivity,
-        neighbor_tables=topology.neighbor_tables,
-        geometry=metrics.fields,
-        refinement=refinement.fields,
-        metadata=metadata,
+    metadata["construction_parent_grid_name"] = parent.name
+    metadata["construction_parent_uuid"] = parent.metadata["uuidOfHGrid"]
+    return _assemble_icon_grid(
+        spec,
+        options,
+        geometry,
+        topology,
+        metrics.fields,
+        refinement.fields,
+        metadata,
     )
 
 
@@ -1078,6 +1330,8 @@ def cut_grid(
     mode: str = "keep",
     boundary_depth: int = 0,
     smoothing_depth: int = 0,
+    selection: RegionSelectionOptions | None = None,
+    boundary: OpenBoundaryOptions | None = None,
     name: str = "",
 ) -> IconGrid:
     """Extract an open cut grid from an existing in-memory grid.
@@ -1090,7 +1344,14 @@ def cut_grid(
     from ._limited_area import cut_existing_grid
 
     if isinstance(spec, CutGridSpec):
-        if mode != "keep" or boundary_depth != 0 or smoothing_depth != 0 or name:
+        if (
+            mode != "keep"
+            or boundary_depth != 0
+            or smoothing_depth != 0
+            or selection is not None
+            or boundary is not None
+            or name
+        ):
             raise TypeError("cut options cannot be passed when spec is a CutGridSpec")
     else:
         spec = CutGridSpec(
@@ -1098,6 +1359,8 @@ def cut_grid(
             mode=mode,
             boundary_depth=boundary_depth,
             smoothing_depth=smoothing_depth,
+            selection=RegionSelectionOptions() if selection is None else selection,
+            boundary=OpenBoundaryOptions() if boundary is None else boundary,
             name=name,
         )
 
@@ -1109,19 +1372,31 @@ def cut_grid(
         parent_uuid=grid.metadata["uuidOfHGrid"],
     )
     geometry_spec = grid.geometry_spec or grid.spec
-    crs_keys = (
+    source_geometry_keys = (
         "crs_id",
         "crs_name",
         "grid_mapping_name",
         "ellipsoid_name",
         "semi_major_axis",
         "inverse_flattening",
-    )
-    metadata.update(
-        {key: grid.metadata[key] for key in crs_keys if key in grid.metadata}
+        "domain_length",
+        "domain_height",
+        "periodic_layout",
     )
     metadata.update(
         {
+            key: grid.metadata[key]
+            for key in source_geometry_keys
+            if key in grid.metadata
+        }
+    )
+    metadata.update(
+        {
+            "grid_geometry": grid.metadata.get(
+                "source_grid_geometry",
+                grid.metadata.get("grid_geometry", SPHERE_GEOMETRY),
+            ),
+            "open_boundary": 1,
             "source_grid_name": grid.name,
             "parent_grid_geometry": grid.metadata.get("grid_geometry"),
             "source_grid_geometry": grid.metadata.get(
@@ -1134,35 +1409,23 @@ def cut_grid(
             ),
             "source_periodic": int(getattr(geometry_spec, "periodic", False)),
             "source_periodic_x": int(getattr(geometry_spec, "periodic_x", False)),
-            "boundary_depth_index": spec.boundary_depth,
+            "selection_buffer_rings": spec.boundary_depth
+            or spec.selection.buffer_rings,
+            "boundary_depth_index": spec.boundary.indexing_depth,
+            "boundary_metric_closure": spec.boundary.metric_closure,
+            "boundary_ordering": spec.boundary.ordering,
             "smoothing_depth": spec.smoothing_depth,
             "cut_mode": spec.mode,
         }
     )
-    return IconGrid(
-        spec=spec,
-        options=grid.options,
-        vertices=geometry.vertices,
-        cells=geometry.cells,
-        lon=geometry.lon,
-        lat=geometry.lat,
-        vertex_lon=geometry.vertex_lon,
-        vertex_lat=geometry.vertex_lat,
-        cell_center_xyz=geometry.cell_center_xyz,
-        cell_vertex_lon=geometry.cell_vertex_lon,
-        cell_vertex_lat=geometry.cell_vertex_lat,
-        edges=topology.edges,
-        cell_edges=topology.cell_edges,
-        edge_cells=topology.edge_cells,
-        edge_center_xyz=topology.edge_center_xyz,
-        edge_lon=topology.edge_lon,
-        edge_lat=topology.edge_lat,
-        icon_connectivity=topology.icon_connectivity,
-        connectivity=topology.connectivity,
-        neighbor_tables=topology.neighbor_tables,
-        geometry=metrics.fields,
-        refinement=refinement.fields,
-        metadata=metadata,
+    return _assemble_icon_grid(
+        spec,
+        grid.options,
+        geometry,
+        topology,
+        metrics.fields,
+        refinement.fields,
+        metadata,
         geometry_spec=geometry_spec,
     )
 
@@ -1250,9 +1513,13 @@ def _sadourny_root_grid(
 
         values = [first]
         for cut in range(1, root):
-            point = (root - cut) * base_vertices[first] + cut * base_vertices[second]
+            point = _great_circle_interpolate(
+                base_vertices[first],
+                base_vertices[second],
+                cut / root,
+            )
             values.append(len(vertices))
-            vertices.append(_normalize(point))
+            vertices.append(point)
         values.append(second)
         directed_edge_vertices[key] = values
         directed_edge_vertices[reverse_key] = list(reversed(values))
@@ -1287,9 +1554,13 @@ def _sadourny_root_grid(
                 right = subdivide(a, c)[row]
                 row_vertices = [left]
                 for cut in range(1, row):
-                    point = (row - cut) * vertices[left] + cut * vertices[right]
+                    point = _great_circle_interpolate(
+                        vertices[left],
+                        vertices[right],
+                        cut / row,
+                    )
                     row_vertices.append(len(vertices))
-                    vertices.append(_normalize(point))
+                    vertices.append(point)
                 row_vertices.append(right)
                 v1 = row_vertices + [-1] * (root - row)
 
@@ -1336,6 +1607,22 @@ def _sadourny_root_grid(
         child_edge_cells=edge_cell_array,
     )
     return vertex_array, cell_array, provenance
+
+
+def _great_circle_interpolate(
+    first: np.ndarray,
+    second: np.ndarray,
+    fraction: float,
+) -> np.ndarray:
+    """Return an equal-arc spherical interpolation between two points."""
+    angle = float(np.arccos(np.clip(np.dot(first, second), -1.0, 1.0)))
+    sine = np.sin(angle)
+    if np.isclose(sine, 0.0):
+        return _normalize((1.0 - fraction) * first + fraction * second)
+    point = (
+        np.sin((1.0 - fraction) * angle) * first + np.sin(fraction * angle) * second
+    ) / sine
+    return _normalize(point)
 
 
 def _cells_from_edge_cells(
@@ -2825,7 +3112,7 @@ def _metadata(
         "grid_root": getattr(spec, "root", 0),
         "grid_level": getattr(spec, "bisections", 0),
         "sphere_radius": options.sphere_radius,
-        "grid_geometry": 1,
+        "grid_geometry": SPHERE_GEOMETRY,
         "grid_cell_type": 3,
         "number_of_grid_used": 1,
         "center": 255,
@@ -2850,6 +3137,7 @@ def _metadata(
                 "spring_beta": options.global_grid.beta_spring,
                 "spring_maxit": options.global_grid.maxit,
                 "indexing_algorithm": options.global_grid.indexing_algorithm,
+                "root_subdivision": "great_circle",
                 "grid_mapping_name": "lat_long_on_sphere",
                 "global_grid": 1,
             }
@@ -2864,7 +3152,7 @@ def _metadata(
     if isinstance(spec, TorusGridSpec):
         metadata.update(
             {
-                "grid_geometry": 2,
+                "grid_geometry": PLANAR_TORUS_GEOMETRY,
                 "periodic": 1,
                 "crs_name": "Planar torus",
                 "grid_mapping_name": "cartesian",
@@ -2873,12 +3161,19 @@ def _metadata(
                 "torus_nx": spec.nx,
                 "torus_ny": spec.ny,
                 "torus_edge_length": spec.edge_length,
+                "periodic_layout": spec.periodic_layout,
             }
         )
     elif isinstance(spec, _PLANAR_GRID_SPEC_TYPES):
+        if isinstance(spec, StretchedTorusGridSpec):
+            grid_geometry = PLANAR_TORUS_GEOMETRY
+        elif isinstance(spec, ChannelGridSpec):
+            grid_geometry = PLANAR_CHANNEL_GEOMETRY
+        else:
+            grid_geometry = PLANAR_GEOMETRY
         metadata.update(
             {
-                "grid_geometry": 2,
+                "grid_geometry": grid_geometry,
                 "periodic": int(getattr(spec, "periodic", False)),
                 "periodic_x": int(getattr(spec, "periodic_x", False)),
                 "crs_name": "Planar",
@@ -2891,7 +3186,9 @@ def _metadata(
         if hasattr(spec, "domain_length"):
             metadata["domain_length"] = spec.domain_length
             metadata["domain_height"] = spec.domain_height
-        elif hasattr(spec, "edge_length"):
+            if getattr(spec, "periodic", False):
+                metadata["periodic_layout"] = spec.periodic_layout
+        if hasattr(spec, "edge_length"):
             metadata["planar_edge_length"] = spec.edge_length
         else:
             metadata["planar_dx"] = spec.dx
@@ -2899,18 +3196,41 @@ def _metadata(
     elif isinstance(spec, LimitedAreaGridSpec):
         metadata.update(
             {
-                "grid_geometry": 3,
+                "grid_geometry": SPHERE_GEOMETRY,
+                "open_boundary": 1,
+                "source_grid_geometry": SPHERE_GEOMETRY,
+                "grid_root": spec.parent.root,
+                "grid_level": spec.parent.bisections,
                 "parent_grid_name": spec.parent_grid_name,
                 "limited_area_region": _region_class_name(spec.region),
-                "boundary_depth_index": spec.boundary_depth,
+                "limited_area_construction": spec.construction,
+                "selection_inclusion": spec.selection.inclusion,
+                "selection_cleanup": spec.selection.cleanup,
+                "selection_buffer_rings": spec.boundary_depth
+                or spec.selection.buffer_rings,
+                "boundary_depth_index": spec.boundary.indexing_depth,
+                "boundary_metric_closure": spec.boundary.metric_closure,
+                "boundary_ordering": spec.boundary.ordering,
+                "local_optimization_iterations": spec.local_optimization_iterations,
+                "centre": options.global_grid.centre,
+                "subcentre": options.global_grid.subcentre,
+                "center": options.global_grid.centre,
+                "subcenter": options.global_grid.subcentre,
+                "number_of_grid_used": options.global_grid.number_of_grid_used or 1,
             }
         )
     elif isinstance(spec, CutGridSpec):
         metadata.update(
             {
-                "grid_geometry": 3,
+                "open_boundary": 1,
                 "cut_mode": spec.mode,
-                "boundary_depth_index": spec.boundary_depth,
+                "selection_inclusion": spec.selection.inclusion,
+                "selection_cleanup": spec.selection.cleanup,
+                "selection_buffer_rings": spec.boundary_depth
+                or spec.selection.buffer_rings,
+                "boundary_depth_index": spec.boundary.indexing_depth,
+                "boundary_metric_closure": spec.boundary.metric_closure,
+                "boundary_ordering": spec.boundary.ordering,
                 "smoothing_depth": spec.smoothing_depth,
                 "cut_region_count": len(spec.regions),
             }
@@ -2945,6 +3265,12 @@ def _spec_uuid(
                 asdict(options.global_optimization)
             ),
         }
+        if spec.root > 2:
+            # R1 and R2 are geometrically unchanged: equal-arc interpolation
+            # coincides with their endpoints/midpoint. Preserve their UUIDs,
+            # but prevent pre-change R3+ grids from sharing a UUID with the
+            # corrected equal-arc geometry.
+            payload["root_subdivision"] = "great_circle"
         return str(
             uuid.uuid5(
                 uuid.NAMESPACE_URL,
@@ -2963,16 +3289,22 @@ def _spec_uuid(
                 "nx": spec.nx,
                 "ny": spec.ny,
                 "edge_length": _canonical_float(spec.edge_length),
+                "periodic_layout": spec.periodic_layout,
             }
         )
     elif isinstance(spec, LimitedAreaGridSpec):
+        spec_payload = asdict(spec)
         payload.update(
             {
                 "family": "limited_area",
                 "parent_grid_name": spec.parent_grid_name,
                 "parent_uuid": parent_uuid,
-                "region": _canonicalize_payload(asdict(spec)["region"]),
+                "region": _canonicalize_payload(spec_payload["region"]),
                 "boundary_depth": spec.boundary_depth,
+                "construction": spec.construction,
+                "selection": _canonicalize_payload(spec_payload["selection"]),
+                "boundary": _canonicalize_payload(spec_payload["boundary"]),
+                "local_optimization_iterations": spec.local_optimization_iterations,
             }
         )
     elif isinstance(spec, _PLANAR_GRID_SPEC_TYPES):
@@ -2986,6 +3318,7 @@ def _spec_uuid(
             }
         )
     elif isinstance(spec, CutGridSpec):
+        spec_payload = asdict(spec)
         payload.update(
             {
                 "family": "cut",
@@ -2993,7 +3326,9 @@ def _spec_uuid(
                 "mode": spec.mode,
                 "boundary_depth": spec.boundary_depth,
                 "smoothing_depth": spec.smoothing_depth,
-                "regions": _canonicalize_payload(asdict(spec)["regions"]),
+                "regions": _canonicalize_payload(spec_payload["regions"]),
+                "selection": _canonicalize_payload(spec_payload["selection"]),
+                "boundary": _canonicalize_payload(spec_payload["boundary"]),
             }
         )
     else:
@@ -3019,30 +3354,17 @@ def _canonicalize_payload(value: Any) -> Any:
 def grid_uuid(
     grid_name: str,
     *,
-    sphere_radius: float = EARTH_RADIUS_M,
+    sphere_radius: float | _UnsetOption = _OPTION_UNSET,
     options: IconGridOptions | Mapping[str, Any] | None = None,
 ) -> str:
-    canonical_sphere_radius = finite_float_option("sphere_radius", sphere_radius)
-    if canonical_sphere_radius <= 0.0:
-        raise ValueError("sphere_radius must be positive")
+    """Return the UUID generated for a global grid specification and options."""
     grid_options = _resolve_options(options)
-    if sphere_radius != EARTH_RADIUS_M:
+    if not isinstance(sphere_radius, _UnsetOption):
+        canonical_sphere_radius = finite_float_option("sphere_radius", sphere_radius)
+        if canonical_sphere_radius <= 0.0:
+            raise ValueError("sphere_radius must be positive")
         grid_options = replace(grid_options, sphere_radius=canonical_sphere_radius)
-    payload = {
-        "generator": "grid_generator",
-        "grid": parse_grid_spec(grid_name).name,
-        "sphere_radius": _canonical_float(canonical_sphere_radius),
-        "global_grid": _canonicalize_payload(asdict(grid_options.global_grid)),
-        "global_optimization": _canonicalize_payload(
-            asdict(grid_options.global_optimization)
-        ),
-    }
-    return str(
-        uuid.uuid5(
-            uuid.NAMESPACE_URL,
-            json.dumps(payload, sort_keys=True, separators=(",", ":")),
-        )
-    )
+    return _spec_uuid(parse_grid_spec(grid_name), grid_options)
 
 
 def _canonical_float(value: float) -> float:

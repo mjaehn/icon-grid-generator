@@ -1,5 +1,11 @@
 # Design Notes
 
+User guidance for fully functional limited-area and general open-boundary ICON
+grids is documented separately in
+[Generating Limited-Area ICON Grids](limited-area-icon-design.md). Its
+implementation-details section distinguishes correctness and current ICON-NWP
+requirements from explicit alternative scientific policies.
+
 ICON Grid Generator builds in-memory `IconGrid` objects through a small,
 deterministic pipeline:
 
@@ -11,19 +17,28 @@ deterministic pipeline:
 5. Build refinement/provenance fields.
 6. Assemble metadata, UUIDs, conversion helpers, and optional NetCDF output.
 
-Very large global grids use an export-first variant: generate the largest base
-stage with at most 1,310,720 cells (R2B7 for the standard R2 family), refine
-compact topology stage by stage, checkpoint each completed stage on disk, and
-construct NetCDF-only fields in bounded groups. This path returns the output
-`Path` rather than a complete `IconGrid`.
+File-oriented generation is coordinated by one pipeline for every grid family.
+It writes NetCDF-only transforms in entity chunks and returns the output `Path`
+rather than a complete `IconGrid`. Very large global grids generate the largest
+base stage with at most 1,310,720 cells (R2B7 for the standard R2 family), refine
+compact topology stage by stage, and checkpoint each completed stage on disk.
+Limited-area grids use that same compact engine for their construction parent
+and perform chunked regional selection before materializing the selected mesh.
+Planar grids have no recursive stages; preallocated geometry and array-based
+edge assembly avoid the Python object graphs that previously dominated their
+construction overhead.
 
 ## Compatibility Contracts
 
-- Public grid specs, `generate_grid()`, and global-only
+- Public grid specs, `generate_grid()`, and the file-oriented
   `generate_grid_to_netcdf()` are the main generation API.
 - `IconGrid.dims` and array shapes derive deterministically from the spec.
 - Internal topology arrays are zero-based; exported NetCDF index fields are
   one-based where ICON expects that convention.
+- ICON `grid_geometry` describes only coordinate geometry. Spherical global,
+  limited-area, and cut grids use `1`; planar torus, channel, and general-plane
+  grids use `2`, `3`, and `4`. The independent `open_boundary` flag selects
+  strict regional connectivity and boundary validation.
 - Metadata and grid UUIDs are stable for unchanged canonical inputs.
 
 ## Feature Boundaries
@@ -31,8 +46,9 @@ construct NetCDF-only fields in bounded groups. This path returns the output
 - The package exposes a Python API and does not provide workflow-specific command
   wrappers.
 - Global, planar, limited-area, optimization, diffusion, diagnostics, and
-  normal NetCDF export share the `IconGrid` data model. Export-first global
-  generation uses a compact private representation.
+  normal NetCDF export share the `IconGrid` data model. File-oriented generation
+  is coordinated in `_pipeline.py`; global grids and limited-area parents share
+  the compact private representation in `_streaming.py`.
 - `grid_generator.py` is the public facade; focused private modules contain the
   spherical, planar, regional, NetCDF, and streaming implementations.
 - Triangles are the only supported cell family.
@@ -46,14 +62,18 @@ construct NetCDF-only fields in bounded groups. This path returns the output
 - Global grid generation uses staged spring relaxation by default; raw
   bisection remains available with `optimize_global=False` for diagnostics and
   topology checks.
+- Root grids subdivide every icosahedron edge and face row by equal great-circle
+  arc length for every root.
 - Planar triangular variants share one builder pipeline. The spec object
   carries variant flags such as `periodic` and `periodic_x`; `_planar.py`
   dispatches geometry, topology, and metric behavior from those flags instead
   of adding separate public generation entry points.
-- Doubly periodic triangular grids use the two coupled lattice vectors of the
-  skew fundamental domain. Crossing the periodic y boundary therefore applies
-  both a y wrap and the corresponding x shift. Geometry transforms use the same
-  minimum-image convention when averaging neighboring vertices.
+- Doubly periodic triangular grids use a rectangular fundamental domain by
+  default: x and y wrap independently, while the row offset is carried by the
+  y-boundary vertex identification. This requires an even number of rows.
+  `periodic_layout="skew"` retains the coupled lattice vectors and permits odd
+  row counts. Generation and geometry transforms use the selected convention
+  consistently.
 - Planar dual-edge lengths are computed from generated cell centers through
   edge centers rather than assumed equilateral formulas. Planar vertex dual
   areas use one third of each incident triangle, so open-grid dual areas
@@ -84,15 +104,22 @@ construct NetCDF-only fields in bounded groups. This path returns the output
   options. Limited-area and cut-grid payloads include the source parent UUID,
   and `uuidOfParHGrid` records that source. Any payload change is a
   compatibility change.
-- NetCDF export is an internal module boundary. Public users should call
-  `IconGrid.to_netcdf(path)` for in-memory grids or
-  `generate_grid_to_netcdf(...)` for export-first global generation.
+- NetCDF export is an internal module boundary. Public users call
+  `IconGrid.to_netcdf(path)` when they already have an in-memory grid, or
+  `generate_grid_to_netcdf(...)` when the file is the desired result. The latter
+  adds generation dispatch; both calls share the canonical chunked atomic
+  writer. File-oriented generation selects compact export-first stages for
+  large global grids and limited-area construction parents.
 - For compatibility with established ICON grid files, spherical NetCDF
   `edgequad_area` values are normalized by `sphere_radius**2`. The exported
   variable is therefore dimensionless (`units = "1"`) and carries a
   `normalization` attribute. In-memory `IconGrid.geometry` retains physical
   square-metre values. This compatibility convention is not applied to planar
   grids.
+- The default full schema includes the established `quadrilateral_area`,
+  `vlon_vertices`, and `vlat_vertices` variables.
+  The legacy quadrilateral field remains an all-zero placeholder; ICON uses
+  `edgequad_area` for the actual edge-quadrilateral metric.
 - Xarray public connectivity is zero-based with `-1` for missing neighbors;
   parent-provenance arrays remain one-based with `0` for no parent. Variables
   carry explicit `start_index` and `missing_value` attributes.
@@ -140,11 +167,11 @@ the current vertex before the incident proposals are averaged. `diffuse_grid()`
 uses the same mean displacement multiplied by
 `diffusion_constant * dt * neighbor_weight`.
 
-Periodic displacements use the same coupled lattice minimum-image operation as
-metric generation. Spherical vertices are renormalized to `radius`; planar z
-coordinates are restored; periodic planar coordinates are wrapped to the
-fundamental domain. Open-boundary vertices are excluded from updates when
-`fixed_boundary=True`.
+Periodic displacements use the same configured rectangular or coupled-lattice
+minimum-image operation as metric generation. Spherical vertices are
+renormalized to `radius`; planar z coordinates are restored; periodic planar
+coordinates are wrapped to the selected fundamental domain. Open-boundary
+vertices are excluded from updates when `fixed_boundary=True`.
 
 After movement, the grid rebuilds centers, projected coordinates, metric fields,
 normal vectors, and summary metadata. Topology and refinement arrays are
@@ -168,13 +195,22 @@ the update, so callers remain responsible for checking scientific quality.
 - The implementation assumes closed global triangular meshes have vertex
   valence at most six. Limited-area and planar grids use separate open-mesh
   paths where boundary sentinels are expected.
-- Longitude/latitude rectangles and polygons are center-selection predicates
-  evaluated in a wrapped equirectangular lon/lat plane. Circles use great-circle
-  angular distance. Use small regional rectangles/polygons away from the poles,
-  or provide an explicit scientific comparison for polar and very large areas.
+- Regional circles and longitude/latitude boxes default to circumdisk
+  intersection using cell circumcenters and circumradii. Explicit center and
+  center-or-vertex policies remain available. Package-specific polygons use
+  overlap semantics in a wrapped lon/lat plane; use small polygons away from
+  the poles or provide an explicit scientific comparison for polar domains.
 - Planar `lon`/`lat` fields are normalized compatibility and visualization
   coordinates, not a geographic CRS. Scientific planar calculations should use
   Cartesian coordinates and metric arrays.
+- Planar NetCDF geometry attributes use the physical domain extents from the
+  specification. Channel `domain_length` is the x period; open parallelogram
+  and ragged values describe their nominal unperturbed extents.
+- Correct geometry metadata does not guarantee model-operator support. ICON
+  2024.10's standard NWP least-squares and tangent-plane interpolation dispatch
+  supports spherical and planar-torus geometry, but rejects planar-channel and
+  general-planar geometry. Those families require a consumer with matching
+  operators and are not claimed as standard ICON-NWP simulation grids.
 - `smoothing_depth` on a cut is an ICON control-field value written uniformly
   to `smooth_c_ctrl`; it does not invoke the geometry smoothing algorithms.
 - `check_grid()` is a structural check. It does not independently rederive all
@@ -218,23 +254,52 @@ Checkpoint and NetCDF columns are logical sizes at completion.
 
 ### Full output
 
-| Grid | Resolution | Cells | Generation | NetCDF export | Total | Peak RSS | Checkpoint storage | NetCDF storage |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `R02B08` | 9.86 km | 5,242,880 | 54.8 s | 21.6 s | 76.4 s | 1.94 GiB | 0.77 GiB | 4.09 GiB |
-| `R02B09` | 4.93 km | 20,971,520 | 72.3 s | 46.9 s | 1.99 min | 6.48 GiB | 3.20 GiB | 16.37 GiB |
-| `R02B10` | 2.47 km | 83,886,080 | 3.45 min | 3.69 min | 7.14 min | 24.00 GiB | 12.92 GiB | 65.47 GiB |
-| `R02B11` | 1.23 km | 335,544,320 | 11.78 min | 17.49 min | 29.27 min | 93.78 GiB | 51.83 GiB | 261.88 GiB |
-| `R02B12` | 0.616 km | 1,342,177,280 | 43.51 min | 91.24 min | 134.74 min | 328.18 GiB | 162.46 GiB | 1,047.50 GiB |
+The timings below were measured for the former 85-field full schema. The
+current 88-field schema adds 75 GiB at R2B12, for an estimated 1,122.50 GiB
+file. Export time has not yet been remeasured and the historical timings are
+retained only as a scaling baseline.
+
+#### Runtime
+
+| Grid | Resolution | Cells | Generation | NetCDF export | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `R02B08` | 9.86 km | 5,242,880 | 54.8 s | 21.6 s | 76.4 s |
+| `R02B09` | 4.93 km | 20,971,520 | 72.3 s | 46.9 s | 1.99 min |
+| `R02B10` | 2.47 km | 83,886,080 | 3.45 min | 3.69 min | 7.14 min |
+| `R02B11` | 1.23 km | 335,544,320 | 11.78 min | 17.49 min | 29.27 min |
+| `R02B12` | 0.616 km | 1,342,177,280 | 43.51 min | 91.24 min | 134.74 min |
+
+#### Memory and storage
+
+| Grid | Peak RSS | Checkpoint storage | NetCDF storage |
+| --- | ---: | ---: | ---: |
+| `R02B08` | 1.94 GiB | 0.77 GiB | 4.09 GiB |
+| `R02B09` | 6.48 GiB | 3.20 GiB | 16.37 GiB |
+| `R02B10` | 24.00 GiB | 12.92 GiB | 65.47 GiB |
+| `R02B11` | 93.78 GiB | 51.83 GiB | 261.88 GiB |
+| `R02B12` | 328.18 GiB | 162.46 GiB | about 1,122.50 GiB |
 
 ### Reduced output
 
-| Grid | Resolution | Cells | Generation | NetCDF export | Total | Peak RSS | Checkpoint storage | NetCDF storage |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `R02B08` | 9.86 km | 5,242,880 | 37.3 s | 10.8 s | 48.1 s | 2.10 GiB | 0.77 GiB | 1.89 GiB |
-| `R02B09` | 4.93 km | 20,971,520 | 72.8 s | 26.4 s | 1.65 min | 6.65 GiB | 3.20 GiB | 7.58 GiB |
-| `R02B10` | 2.47 km | 83,886,080 | 3.83 min | 1.57 min | 5.40 min | 24.44 GiB | 12.92 GiB | 30.31 GiB |
-| `R02B11` | 1.23 km | 335,544,320 | 12.92 min | 7.54 min | 20.46 min | 93.78 GiB | 51.83 GiB | 121.25 GiB |
-| `R02B12` | 0.616 km | 1,342,177,280 | 42.03 min | 42.05 min | 84.08 min | 328.18 GiB | 162.46 GiB | 485.00 GiB |
+#### Runtime
+
+| Grid | Resolution | Cells | Generation | NetCDF export | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `R02B08` | 9.86 km | 5,242,880 | 37.3 s | 10.8 s | 48.1 s |
+| `R02B09` | 4.93 km | 20,971,520 | 72.8 s | 26.4 s | 1.65 min |
+| `R02B10` | 2.47 km | 83,886,080 | 3.83 min | 1.57 min | 5.40 min |
+| `R02B11` | 1.23 km | 335,544,320 | 12.92 min | 7.54 min | 20.46 min |
+| `R02B12` | 0.616 km | 1,342,177,280 | 42.03 min | 42.05 min | 84.08 min |
+
+#### Memory and storage
+
+| Grid | Peak RSS | Checkpoint storage | NetCDF storage |
+| --- | ---: | ---: | ---: |
+| `R02B08` | 2.10 GiB | 0.77 GiB | 1.89 GiB |
+| `R02B09` | 6.65 GiB | 3.20 GiB | 7.58 GiB |
+| `R02B10` | 24.44 GiB | 12.92 GiB | 30.31 GiB |
+| `R02B11` | 93.78 GiB | 51.83 GiB | 121.25 GiB |
+| `R02B12` | 328.18 GiB | 162.46 GiB | 485.00 GiB |
 
 The field profile does not change core topology generation, so differences in
 that column are run-to-run variability. Reduced output omits unselected
@@ -303,8 +368,8 @@ Large-grid generation uses:
    incidence, and the primal normals required by the next stage;
 6. immutable disk-backed checkpoint snapshots selected by an atomic manifest
    update, preserving the preceding stage if an overwrite is interrupted;
-7. export-first NetCDF construction that writes connectivity and derived fields
-   sequentially and releases each table before constructing the next; and
+7. export-first NetCDF construction that computes connectivity conversions and
+   derived fields in entity chunks for every grid family; and
 8. scale-relative orientation checks that remain valid when geometric
    determinants shrink at sub-kilometre resolution.
 
@@ -315,11 +380,13 @@ correct deterministic NumPy path, which is suitable for modest grids but not
 high-resolution global generation. Explicit `accelerator="numba"` fails if
 Numba is unavailable.
 
-The export-first path is global-only and requires Numba above its in-memory base
-stage. `generate_grid()` retains the NumPy path for in-memory work. By default,
-checkpoints live beside the output; large jobs require disk-backed output and
-checkpoint locations rather than a memory-backed temporary filesystem. Atomic
-replacement can temporarily retain both checkpoint snapshots or both the old
-and new NetCDF files, so provision more than the completed logical sizes. A
-successful work directory can be removed when no later resume or extension is
-needed.
+Compact multilevel stages require Numba above the in-memory base stage and are
+used for direct global output and limited-area construction parents.
+`generate_grid()` retains the NumPy path for in-memory work. Standalone planar
+grids use the shared chunked writer but need no bisection checkpoints. By
+default, checkpoints live beside the output; large jobs require disk-backed
+output and checkpoint locations rather than a memory-backed temporary
+filesystem. Atomic replacement can temporarily retain both checkpoint
+snapshots or both the old and new NetCDF files, so provision more than the
+completed logical sizes. A successful work directory can be removed when no
+later resume or extension is needed.
